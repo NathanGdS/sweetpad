@@ -4,7 +4,13 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[features]
+# Exposes KdfParams::FAST so app tests don't spend seconds in Argon2.
+test-kdf = []
+
 [dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+chacha20poly1305 = "0.10"
 dirs = "6"
 log.workspace = true
 semver = "1"
@@ -12,6 +18,7 @@ serde.workspace = true
 serde_json.workspace = true
 toml = "0.8"
 ulid = "1"
+zeroize = "1"
 unicode-segmentation = "1"
 
 [dev-dependencies]
