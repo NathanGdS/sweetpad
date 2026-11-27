@@ -1,0 +1,57 @@
+//! Default key bindings. Editor keys apply inside `key_context("Editor")`.
+
+use gpui::KeyBinding;
+
+use crate::actions::*;
+
+/// Key context of the editor element.
+pub const EDITOR_CONTEXT: &str = "Editor";
+
+pub fn bindings() -> Vec<KeyBinding> {
+    let e = Some(EDITOR_CONTEXT);
+    vec![
+        KeyBinding::new("left", MoveLeft, e),
+        KeyBinding::new("right", MoveRight, e),
+        KeyBinding::new("up", MoveUp, e),
+        KeyBinding::new("down", MoveDown, e),
+        KeyBinding::new("ctrl-left", MoveWordLeft, e),
+        KeyBinding::new("ctrl-right", MoveWordRight, e),
+        KeyBinding::new("home", MoveLineStart, e),
+        KeyBinding::new("end", MoveLineEnd, e),
+        KeyBinding::new("ctrl-home", MoveDocStart, e),
+        KeyBinding::new("ctrl-end", MoveDocEnd, e),
+        KeyBinding::new("pageup", PageUp, e),
+        KeyBinding::new("pagedown", PageDown, e),
+        KeyBinding::new("shift-left", SelectLeft, e),
+        KeyBinding::new("shift-right", SelectRight, e),
+        KeyBinding::new("shift-up", SelectUp, e),
+        KeyBinding::new("shift-down", SelectDown, e),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, e),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, e),
+        KeyBinding::new("shift-home", SelectLineStart, e),
+        KeyBinding::new("shift-end", SelectLineEnd, e),
+        KeyBinding::new("ctrl-shift-home", SelectDocStart, e),
+        KeyBinding::new("ctrl-shift-end", SelectDocEnd, e),
+        KeyBinding::new("shift-pageup", SelectPageUp, e),
+        KeyBinding::new("shift-pagedown", SelectPageDown, e),
+        KeyBinding::new("ctrl-a", SelectAll, e),
+        KeyBinding::new("backspace", Backspace, e),
+        KeyBinding::new("shift-backspace", Backspace, e),
+        KeyBinding::new("delete", Delete, e),
+        KeyBinding::new("ctrl-backspace", DeleteWordLeft, e),
+        KeyBinding::new("ctrl-delete", DeleteWordRight, e),
+        KeyBinding::new("enter", Newline, e),
+        KeyBinding::new("shift-enter", Newline, e),
+        KeyBinding::new("tab", Tab, e),
+        KeyBinding::new("ctrl-c", Copy, e),
+        KeyBinding::new("ctrl-insert", Copy, e),
+        KeyBinding::new("ctrl-x", Cut, e),
+        KeyBinding::new("shift-delete", Cut, e),
+        KeyBinding::new("ctrl-v", Paste, e),
+        KeyBinding::new("shift-insert", Paste, e),
+        KeyBinding::new("ctrl-z", Undo, e),
+        KeyBinding::new("ctrl-y", Redo, e),
+        KeyBinding::new("ctrl-shift-z", Redo, e),
+        KeyBinding::new("escape", Cancel, e),
+    ]
+}

@@ -1,5 +1,9 @@
 //! SweetPad desktop app.
 
+pub mod actions;
+pub mod editor;
+pub mod keymap;
+
 use std::path::PathBuf;
 
 use gpui::{App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, size};
