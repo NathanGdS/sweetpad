@@ -6,6 +6,7 @@ pub mod document;
 pub mod editor;
 pub mod keymap;
 pub mod notes;
+pub mod persistence;
 #[cfg(test)]
 pub mod test_support;
 pub mod theme;
@@ -76,6 +77,12 @@ pub fn run(options: Options) {
         )
         .expect("failed to open the main window");
         cx.activate(true);
+        // Last chance to get every note on disk.
+        cx.on_app_quit(|cx| {
+            persistence::flush_all(cx);
+            async {}
+        })
+        .detach();
     });
 }
 

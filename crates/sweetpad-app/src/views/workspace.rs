@@ -2,8 +2,8 @@
 
 use gpui::{
     AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, prelude::FluentBuilder, px,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    Window, div, prelude::FluentBuilder, px,
 };
 use sweetpad_core::ids::NoteId;
 
@@ -32,8 +32,15 @@ pub struct Workspace {
     pub(crate) quick_switcher: Option<(Entity<QuickSwitcher>, Subscription)>,
     pub(crate) menu: Option<(Entity<Menu>, Subscription)>,
     pub(crate) dialog: Option<(Entity<ConfirmDialog>, Subscription)>,
+    /// The active note's last write failed.
+    save_failed: bool,
+    /// Poll ticks each open note has been failing for (retry every other tick).
+    failing_ticks: std::collections::HashMap<NoteId, u32>,
+    _save_poll: Task<()>,
     window_title: String,
     _subscriptions: Vec<Subscription>,
+    /// Per-tab subscriptions, dropped when the tab closes.
+    pub(crate) doc_subscriptions: std::collections::HashMap<gpui::EntityId, [Subscription; 2]>,
 }
 
 impl Focusable for Workspace {
@@ -60,11 +67,74 @@ impl Workspace {
             quick_switcher: None,
             menu: None,
             dialog: None,
+            save_failed: false,
+            failing_ticks: Default::default(),
+            _save_poll: Task::ready(()),
             window_title: String::new(),
             _subscriptions: vec![theme_changed, notes_changed],
+            doc_subscriptions: Default::default(),
         };
         ws.new_note(window, cx);
+        crate::persistence::register(&cx.entity(), cx);
+        window.on_window_should_close(cx, |_, cx| {
+            crate::persistence::flush_all(cx);
+            true
+        });
+        ws._save_poll = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(crate::persistence::SAVE_POLL)
+                    .await;
+                if this.update(cx, |ws, cx| ws.check_saves(cx)).is_err() {
+                    break;
+                }
+            }
+        });
         ws
+    }
+
+    /// Queues every open note and the index for writing now.
+    pub fn flush(&mut self, cx: &mut Context<Self>) {
+        for doc in &self.tabs {
+            doc.update(cx, |doc, cx| doc.flush(cx));
+        }
+        self.notes.update(cx, |notes, cx| notes.flush(cx));
+    }
+
+    /// "Not saved — retrying" while the active note's last write failed.
+    pub fn save_notice(&self, _: &gpui::App) -> Option<String> {
+        self.save_failed
+            .then(|| "Not saved \u{2014} retrying".to_string())
+    }
+
+    /// Runs every `SAVE_POLL`: retries failed notes every other tick and updates the notice.
+    fn check_saves(&mut self, cx: &mut Context<Self>) {
+        let failures = app_state(cx).writer.failures();
+        let mut ticks = std::mem::take(&mut self.failing_ticks);
+        for doc in self.tabs.clone() {
+            let (id, path) = {
+                let doc = doc.read(cx);
+                (doc.note.clone(), doc.path(cx))
+            };
+            if !failures.iter().any(|(p, _)| *p == path) {
+                continue;
+            }
+            let n = ticks.remove(&id).unwrap_or(0) + 1;
+            if n.is_multiple_of(2) {
+                doc.update(cx, |doc, cx| doc.write(cx));
+            }
+            self.failing_ticks.insert(id, n);
+        }
+        let failed = self
+            .active_document()
+            .is_some_and(|doc| doc.read(cx).save_failed(cx));
+        if failed != self.save_failed {
+            if failed {
+                log::warn!("the active note could not be saved; retrying");
+            }
+            self.save_failed = failed;
+            cx.notify();
+        }
     }
 
     /// Creates an empty note in a tab right after the active one and focuses it.
@@ -117,6 +187,7 @@ impl Workspace {
         let Some(doc) = self.remove_tab(ix, window, cx) else {
             return;
         };
+        doc.update(cx, |doc, cx| doc.flush(cx));
         let (id, untouched) = {
             let doc = doc.read(cx);
             let empty = doc.editor.read(cx).text().is_empty();
@@ -129,8 +200,10 @@ impl Workspace {
 
     /// Closes the note's tab (if open) and moves the note to the trash.
     pub fn delete_note(&mut self, id: &NoteId, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.tab_index(id, cx) {
-            self.remove_tab(ix, window, cx);
+        if let Some(ix) = self.tab_index(id, cx)
+            && let Some(doc) = self.remove_tab(ix, window, cx)
+        {
+            doc.update(cx, |doc, _| doc.cancel_autosave());
         }
         self.notes.update(cx, |notes, cx| notes.delete(id, cx));
     }
@@ -145,6 +218,7 @@ impl Workspace {
             return None;
         }
         let doc = self.tabs.remove(ix);
+        self.doc_subscriptions.remove(&doc.entity_id());
         if self.active > ix || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
@@ -331,7 +405,8 @@ impl Workspace {
                     .update(cx, |notes, cx| notes.touch(&id, Some(title), cx));
             }
         });
-        self._subscriptions.extend([observe, edited]);
+        self.doc_subscriptions
+            .insert(doc.entity_id(), [observe, edited]);
         doc
     }
 
@@ -341,6 +416,11 @@ impl Workspace {
 
     pub fn activate_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
+            if ix != self.active
+                && let Some(doc) = self.active_document().cloned()
+            {
+                doc.update(cx, |doc, cx| doc.flush(cx));
+            }
             self.active = ix;
             self.focus_active(window, cx);
             cx.notify();
@@ -451,7 +531,7 @@ impl Render for Workspace {
         let status = status_bar::StatusBar {
             position: SharedString::from(self.status_text(cx)),
             path: None,
-            notice: None,
+            notice: self.save_notice(cx).map(SharedString::from),
         };
         div()
             .key_context(WORKSPACE_CONTEXT)
@@ -1102,5 +1182,19 @@ mod tests {
             "panel is {:?} tall",
             panel.size.height
         );
+    }
+
+    #[gpui::test]
+    fn closed_tab_drops_its_subscriptions(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("a");
+        let base = ws.read_with(cx, |ws, _| ws.doc_subscriptions.len());
+        for _ in 0..5 {
+            cx.simulate_keystrokes("ctrl-n");
+            cx.simulate_input("b");
+            cx.simulate_keystrokes("ctrl-w");
+        }
+        assert_eq!(ws.read_with(cx, |ws, _| ws.doc_subscriptions.len()), base);
     }
 }
