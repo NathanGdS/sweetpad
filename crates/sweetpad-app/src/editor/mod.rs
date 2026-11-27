@@ -230,6 +230,8 @@ impl Editor {
             return false;
         }
         let range = self.buffer.clip(range.start)..self.buffer.clip(range.end);
+        let text = clean_input(self.mode, text);
+        let text = text.as_str();
         if range.is_empty() && text.is_empty() {
             return false;
         }
@@ -590,9 +592,15 @@ impl Editor {
 
     fn paste(&mut self, _: &Paste, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.history.break_group();
-            self.edit_from_action(self.selection.range(), &text, EditKind::Other, w, cx);
+            self.paste_text(&text, w, cx);
         }
+    }
+
+    /// A paste is always its own undo step, however large.
+    fn paste_text(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
+        self.history.break_group();
+        self.edit_from_action(self.selection.range(), text, EditKind::Other, w, cx);
+        self.history.break_group();
     }
 
     fn undo(&mut self, _: &Undo, w: &mut Window, cx: &mut Context<Self>) {
@@ -680,17 +688,18 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = if self.is_single_line() {
-            text.replace(['\r', '\n'], " ")
-        } else {
-            text.to_string()
-        };
         let range = range_utf16
             .map(|r| self.range_from_utf16(&r))
             .or(self.marked_range.clone())
             .unwrap_or(self.selection.range());
-        self.apply_edit(range, &text, EditKind::Insert, cx);
+        self.apply_edit(range, text, EditKind::Insert, cx);
         self.marked_range = None;
+    }
+
+    fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = item.text() {
+            self.paste_text(&text, window, cx);
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -834,6 +843,15 @@ impl Render for Editor {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(EditorElement::new(cx.entity()))
+    }
+}
+
+/// Text as it enters the buffer: LF newlines, and no newlines at all in one-line fields.
+fn clean_input(mode: EditorMode, text: &str) -> String {
+    let text = sweetpad_core::textfile::normalize_newlines(text);
+    match mode {
+        EditorMode::MultiLine => text,
+        _ => text.replace('\n', " "),
     }
 }
 

@@ -600,3 +600,94 @@ fn drag_below_view_selects_and_scrolls(cx: &mut TestAppContext) {
     assert!(sel.head > 0);
     assert!(scroll.y > px(0.), "follows the drag");
 }
+
+// ---- clipboard (Task 20) -----------------------------------------------------------
+
+fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
+    cx.read_from_clipboard().and_then(|c| c.text())
+}
+
+#[gpui::test]
+fn copy_puts_selection_on_clipboard(cx: &mut TestAppContext) {
+    let (view, cx) = editor(cx, EditorMode::MultiLine, "hello world");
+    cx.write_to_clipboard(ClipboardItem::new_string("old".into()));
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(
+        clipboard(cx).as_deref(),
+        Some("old"),
+        "empty selection copies nothing"
+    );
+    cx.simulate_keystrokes(
+        "ctrl-home shift-right shift-right shift-right shift-right shift-right ctrl-c",
+    );
+    assert_eq!(clipboard(cx).as_deref(), Some("hello"));
+    assert_eq!(text(&view, cx), "hello world");
+}
+
+#[gpui::test]
+fn cut_removes_and_undo_restores(cx: &mut TestAppContext) {
+    let (view, cx) = editor(cx, EditorMode::MultiLine, "");
+    cx.simulate_input("abc def");
+    cx.simulate_keystrokes("shift-home ctrl-x");
+    assert_eq!(text(&view, cx), "");
+    assert_eq!(clipboard(cx).as_deref(), Some("abc def"));
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(&view, cx), "abc def");
+}
+
+#[gpui::test]
+fn paste_crlf_normalized(cx: &mut TestAppContext) {
+    let (view, cx) = editor(cx, EditorMode::MultiLine, "");
+    cx.write_to_clipboard(ClipboardItem::new_string("a\r\nb\rc".into()));
+    cx.simulate_keystrokes("ctrl-v");
+    assert_eq!(text(&view, cx), "a\nb\nc");
+    assert_eq!(
+        view.read_with(cx, |e, _| e.selection()),
+        Selection::caret(5)
+    );
+}
+
+#[gpui::test]
+fn paste_newlines_in_single_line_become_spaces(cx: &mut TestAppContext) {
+    let (view, cx) = editor(cx, EditorMode::SingleLine, "");
+    cx.write_to_clipboard(ClipboardItem::new_string("one\r\ntwo\nthree".into()));
+    cx.simulate_keystrokes("ctrl-v");
+    assert_eq!(text(&view, cx), "one two three");
+}
+
+#[gpui::test]
+fn platform_paste_is_normalized(cx: &mut TestAppContext) {
+    let (view, cx) = editor(cx, EditorMode::MultiLine, "");
+    view.update_in(cx, |e, window, cx| {
+        EntityInputHandler::paste(e, ClipboardItem::new_string("x\r\ny".into()), window, cx)
+    });
+    assert_eq!(text(&view, cx), "x\ny");
+}
+
+#[gpui::test]
+fn paste_replaces_selection(cx: &mut TestAppContext) {
+    let (view, cx) = editor(cx, EditorMode::MultiLine, "keep REPLACE keep");
+    view.update(cx, |e, cx| {
+        e.set_selection(
+            Selection {
+                anchor: 5,
+                head: 12,
+            },
+            cx,
+        )
+    });
+    cx.write_to_clipboard(ClipboardItem::new_string("new".into()));
+    cx.simulate_keystrokes("ctrl-v");
+    assert_eq!(text(&view, cx), "keep new keep");
+}
+
+#[gpui::test]
+fn large_paste_is_one_undo(cx: &mut TestAppContext) {
+    let (view, cx) = hosted(cx, "", 400., 300.);
+    let big = "0123456789abcdef\n".repeat(5 * 1024 * 1024 / 17);
+    cx.write_to_clipboard(ClipboardItem::new_string(big.clone()));
+    cx.simulate_keystrokes("ctrl-v");
+    assert_eq!(view.read_with(cx, |e, _| e.text().len()), big.len());
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(&view, cx), "");
+}
