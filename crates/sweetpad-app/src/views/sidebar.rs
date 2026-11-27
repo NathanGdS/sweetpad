@@ -88,6 +88,7 @@ pub fn render(recents: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
                     div()
                         .id(ElementId::NamedInteger("recent".into(), ix as u64))
                         .debug_selector(move || format!("recent-{ix}"))
+                        .w_full()
                         .h(px(ROW_HEIGHT))
                         .px(px(12.))
                         .flex()

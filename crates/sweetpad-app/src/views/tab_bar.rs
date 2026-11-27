@@ -121,5 +121,9 @@ pub fn render(tabs: Vec<TabInfo>, active: usize, cx: &mut Context<Workspace>) ->
                 .on_click(cx.listener(|ws, _, window, cx| ws.new_note(window, cx))),
         )
         .child(div().flex_1())
-        .child(icon_button("menu", "⋯", cx))
+        .child(
+            icon_button("menu", "⋯", cx)
+                .debug_selector(|| "menu-button".into())
+                .on_click(cx.listener(|ws, _, window, cx| ws.toggle_menu(window, cx))),
+        )
 }

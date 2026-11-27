@@ -7,9 +7,13 @@ use gpui::{
 };
 use sweetpad_core::ids::NoteId;
 
+use super::dialog::{ConfirmDialog, DialogEvent};
+use super::menu::{Menu, MenuEvent, MenuItem};
 use super::quick_switcher::{QuickSwitcher, QuickSwitcherEvent};
 use super::{UI_FONT, UI_TEXT_SIZE, editor_style, sidebar, status_bar, tab_bar};
-use crate::actions::{CloseTab, NewNote, NextTab, PrevTab, QuickSwitch, ToggleSidebar};
+use crate::actions::{
+    CloseTab, DeleteNote, NewNote, NextTab, PrevTab, QuickSwitch, ToggleMenu, ToggleSidebar,
+};
 use crate::app_state::{AppState, app_state};
 use crate::document::{Document, DocumentEvent};
 use crate::notes::Notes;
@@ -26,6 +30,8 @@ pub struct Workspace {
     /// Snapshot of `Notes::recents()` for the sidebar rows, refreshed each render.
     pub(crate) recents: Vec<sweetpad_core::index::NoteMeta>,
     pub(crate) quick_switcher: Option<(Entity<QuickSwitcher>, Subscription)>,
+    pub(crate) menu: Option<(Entity<Menu>, Subscription)>,
+    pub(crate) dialog: Option<(Entity<ConfirmDialog>, Subscription)>,
     window_title: String,
     _subscriptions: Vec<Subscription>,
 }
@@ -52,6 +58,8 @@ impl Workspace {
             sidebar_open: app_state(cx).settings.sidebar_open,
             recents: Vec::new(),
             quick_switcher: None,
+            menu: None,
+            dialog: None,
             window_title: String::new(),
             _subscriptions: vec![theme_changed, notes_changed],
         };
@@ -197,6 +205,87 @@ impl Workspace {
             self.focus_active(window, cx);
             cx.notify();
         }
+    }
+
+    fn menu_items(&self) -> Vec<MenuItem> {
+        let no_note = self.active_document().is_none().then_some("No note open");
+        vec![
+            MenuItem {
+                id: "new-note",
+                label: "New note".into(),
+                shortcut: Some("Ctrl+N"),
+                action: Box::new(NewNote),
+                disabled: None,
+            },
+            MenuItem {
+                id: "delete-note",
+                label: "Delete note".into(),
+                shortcut: None,
+                action: Box::new(DeleteNote),
+                disabled: no_note,
+            },
+        ]
+    }
+
+    /// Opens the `⋯` menu, or closes it if it is open.
+    pub fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some() {
+            self.close_menu(window, cx);
+            return;
+        }
+        let items = self.menu_items();
+        let menu = cx.new(|cx| Menu::new(items, window, cx));
+        let sub = cx.subscribe_in(&menu, window, |ws, _, event, window, cx| match event {
+            MenuEvent::Picked(action) => {
+                let action = action.boxed_clone();
+                ws.close_menu(window, cx);
+                window.dispatch_action(action, cx);
+            }
+            MenuEvent::Dismissed => ws.close_menu(window, cx),
+        });
+        self.menu = Some((menu, sub));
+        cx.notify();
+    }
+
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Asks, then moves the active note to the trash.
+    pub fn confirm_delete_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_document() else {
+            return;
+        };
+        let (id, title) = {
+            let doc = doc.read(cx);
+            (doc.note.clone(), doc.title(cx))
+        };
+        let message = format!(
+            "\u{201c}{title}\u{201d} moves to the trash and is deleted for good after 30 days."
+        );
+        let dialog =
+            cx.new(|cx| ConfirmDialog::new("Delete note?", message, "Delete", true, window, cx));
+        let sub = cx.subscribe_in(&dialog, window, move |ws, _, event, window, cx| {
+            ws.dialog = None;
+            match event {
+                DialogEvent::Confirmed => ws.delete_note(&id, window, cx),
+                DialogEvent::Cancelled => ws.focus_active(window, cx),
+            }
+            cx.notify();
+        });
+        self.dialog = Some((dialog, sub));
+        cx.notify();
+    }
+
+    fn on_toggle_menu(&mut self, _: &ToggleMenu, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_menu(window, cx);
+    }
+
+    fn on_delete_note(&mut self, _: &DeleteNote, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_delete_active(window, cx);
     }
 
     fn on_quick_switch(&mut self, _: &QuickSwitch, window: &mut Window, cx: &mut Context<Self>) {
@@ -374,6 +463,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_prev_tab))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_quick_switch))
+            .on_action(cx.listener(Self::on_toggle_menu))
+            .on_action(cx.listener(Self::on_delete_note))
             .size_full()
             .flex()
             .flex_col()
@@ -401,6 +492,7 @@ impl Render for Workspace {
                             .inset_0()
                             .flex()
                             .justify_center()
+                            .items_start()
                             .pt(px(64.))
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
@@ -412,6 +504,40 @@ impl Render for Workspace {
                     )
                 },
             )
+            .when_some(self.menu.as_ref().map(|(m, _)| m.clone()), |d, menu| {
+                d.child(
+                    div()
+                        .id("menu-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|ws, _, window, cx| ws.close_menu(window, cx)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(tab_bar::TAB_BAR_HEIGHT))
+                                .right(px(4.))
+                                .child(menu),
+                        ),
+                )
+            })
+            .when_some(self.dialog.as_ref().map(|(d, _)| d.clone()), |d, dialog| {
+                d.child(
+                    div()
+                        .id("dialog-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui::black().opacity(0.25))
+                        // Swallow clicks: the dialog must be answered.
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(dialog),
+                )
+            })
     }
 }
 
@@ -829,5 +955,152 @@ mod tests {
             gpui::Modifiers::none(),
         );
         assert!(!switcher_open(&ws, cx));
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        cx.run_until_parked();
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} not rendered"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn menu_open(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        ws.read_with(cx, |ws, _| ws.menu.is_some())
+    }
+
+    fn dialog_open(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        ws.read_with(cx, |ws, _| ws.dialog.is_some())
+    }
+
+    #[gpui::test]
+    fn menu_opens_and_dispatches_new_note(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("one");
+        click(cx, "menu-button");
+        assert!(menu_open(&ws, cx));
+        click(cx, "menu-item-new-note");
+        assert!(!menu_open(&ws, cx));
+        cx.simulate_input("two");
+        assert_eq!(open_titles(&ws, cx), ["one", "two"]);
+    }
+
+    #[gpui::test]
+    fn menu_keyboard_and_escape(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("one");
+        click(cx, "menu-button");
+        cx.simulate_keystrokes("escape");
+        assert!(!menu_open(&ws, cx));
+        cx.simulate_input("!");
+        assert_eq!(open_titles(&ws, cx), ["one!"], "focus returns to the note");
+        // First item is New note.
+        click(cx, "menu-button");
+        cx.simulate_keystrokes("enter");
+        assert!(!menu_open(&ws, cx));
+        assert_eq!(open_titles(&ws, cx).len(), 2);
+    }
+
+    #[gpui::test]
+    fn delete_asks_then_trashes(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("bye");
+        let id = ws.read_with(cx, |ws, cx| ws.tabs[0].read(cx).note.clone());
+        let store = sweetpad_core::store::Store::new(dir.path().to_path_buf());
+        std::fs::create_dir_all(store.notes_dir()).unwrap();
+        std::fs::write(store.plain_path(&id), "bye").unwrap();
+
+        click(cx, "menu-button");
+        click(cx, "menu-item-delete-note");
+        assert!(dialog_open(&ws, cx), "asks first");
+        assert_eq!(open_titles(&ws, cx), ["bye"], "nothing deleted yet");
+        cx.simulate_keystrokes("enter");
+        assert!(!dialog_open(&ws, cx));
+        assert!(open_titles(&ws, cx).is_empty());
+        cx.update(|_, cx| test_support::flush_app(cx));
+        assert!(!store.plain_path(&id).exists());
+        assert_eq!(std::fs::read_dir(store.trash_dir()).unwrap().count(), 1);
+    }
+
+    #[gpui::test]
+    fn delete_cancel_keeps_note(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("stay");
+        click(cx, "menu-button");
+        click(cx, "menu-item-delete-note");
+        cx.simulate_keystrokes("escape");
+        assert!(!dialog_open(&ws, cx));
+        assert_eq!(open_titles(&ws, cx), ["stay"]);
+        // The cancel button works too.
+        click(cx, "menu-button");
+        click(cx, "menu-item-delete-note");
+        click(cx, "dialog-cancel");
+        assert!(!dialog_open(&ws, cx));
+        cx.simulate_input("!");
+        assert_eq!(open_titles(&ws, cx), ["stay!"], "focus returns to the note");
+        assert_eq!(
+            ws.read_with(cx, |ws, cx| ws.notes.read(cx).recents().len()),
+            1
+        );
+    }
+
+    #[gpui::test]
+    fn delete_is_disabled_without_open_note(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_keystrokes("ctrl-w");
+        click(cx, "menu-button");
+        click(cx, "menu-item-delete-note");
+        assert!(!dialog_open(&ws, cx), "disabled rows do nothing");
+        assert!(menu_open(&ws, cx), "and keep the menu open");
+    }
+
+    #[gpui::test]
+    fn menu_arrows_move_between_items(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("x");
+        click(cx, "menu-button");
+        cx.simulate_keystrokes("down down"); // stops at the last item: Delete note
+        cx.simulate_keystrokes("enter");
+        assert!(dialog_open(&ws, cx));
+        cx.simulate_keystrokes("escape");
+        click(cx, "menu-button");
+        cx.simulate_keystrokes("down up enter"); // back to New note
+        assert!(!dialog_open(&ws, cx));
+        assert_eq!(open_titles(&ws, cx).len(), 2);
+    }
+
+    #[gpui::test]
+    fn list_rows_fill_their_panel(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (_ws, cx) = workspace(cx);
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        let row = cx.debug_bounds("recent-0").expect("sidebar row");
+        assert!(
+            row.size.width >= px(sidebar::SIDEBAR_WIDTH - 2.),
+            "sidebar row is {:?} wide",
+            row.size.width
+        );
+        cx.simulate_keystrokes("ctrl-p");
+        cx.run_until_parked();
+        let panel = cx.debug_bounds("switcher-panel").expect("switcher panel");
+        let row = cx.debug_bounds("switcher-0").expect("switcher row");
+        assert!(
+            row.size.width >= panel.size.width - px(2.),
+            "{row:?} in {panel:?}"
+        );
+        // One row: the panel hugs its content instead of filling the window.
+        assert!(
+            panel.size.height < px(120.),
+            "panel is {:?} tall",
+            panel.size.height
+        );
     }
 }

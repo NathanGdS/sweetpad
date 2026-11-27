@@ -137,6 +137,7 @@ impl Render for QuickSwitcher {
                         div()
                             .id(ElementId::NamedInteger("switcher-row".into(), ix as u64))
                             .debug_selector(move || format!("switcher-{ix}"))
+                            .w_full()
                             .h(px(ROW_HEIGHT))
                             .px(px(12.))
                             .flex()
@@ -173,6 +174,7 @@ impl Render for QuickSwitcher {
 
         div()
             .key_context(QUICK_SWITCHER_CONTEXT)
+            .debug_selector(|| "switcher-panel".into())
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_prev))
             .occlude()

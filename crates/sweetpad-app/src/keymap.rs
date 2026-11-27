@@ -3,6 +3,8 @@
 use gpui::KeyBinding;
 
 use crate::actions::*;
+use crate::views::dialog::DIALOG_CONTEXT;
+use crate::views::menu::{self, MENU_CONTEXT};
 use crate::views::quick_switcher::{QUICK_SWITCHER_CONTEXT, SelectNext, SelectPrev};
 
 /// Key context of the editor element.
@@ -17,6 +19,8 @@ pub fn bindings() -> Vec<KeyBinding> {
     // bindings so they win over Editor's up/down.
     let switcher_query = format!("{QUICK_SWITCHER_CONTEXT} > {EDITOR_CONTEXT}");
     let q = Some(switcher_query.as_str());
+    let m = Some(MENU_CONTEXT);
+    let d = Some(DIALOG_CONTEXT);
     vec![
         KeyBinding::new("left", MoveLeft, e),
         KeyBinding::new("right", MoveRight, e),
@@ -70,5 +74,11 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-p", QuickSwitch, w),
         KeyBinding::new("down", SelectNext, q),
         KeyBinding::new("up", SelectPrev, q),
+        KeyBinding::new("down", menu::SelectNext, m),
+        KeyBinding::new("up", menu::SelectPrev, m),
+        KeyBinding::new("enter", Confirm, m),
+        KeyBinding::new("escape", Cancel, m),
+        KeyBinding::new("enter", Confirm, d),
+        KeyBinding::new("escape", Cancel, d),
     ]
 }
