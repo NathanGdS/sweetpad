@@ -103,7 +103,10 @@ pub fn render(tabs: Vec<TabInfo>, active: usize, cx: &mut Context<Workspace>) ->
         .bg(hsla(c.tab_inactive_background))
         .border_b_1()
         .border_color(hsla(c.border))
-        .child(icon_button("toggle-sidebar", "☰", cx))
+        .child(
+            icon_button("toggle-sidebar", "☰", cx)
+                .on_click(cx.listener(|ws, _, _, cx| ws.toggle_sidebar(cx))),
+        )
         .child(
             div()
                 .id("tabs")

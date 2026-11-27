@@ -8,8 +8,8 @@ use gpui::{
 use sweetpad_core::ids::NoteId;
 
 use super::{UI_FONT, UI_TEXT_SIZE, editor_style, sidebar, status_bar, tab_bar};
-use crate::actions::{CloseTab, NewNote, NextTab, PrevTab};
-use crate::app_state::app_state;
+use crate::actions::{CloseTab, NewNote, NextTab, PrevTab, ToggleSidebar};
+use crate::app_state::{AppState, app_state};
 use crate::document::{Document, DocumentEvent};
 use crate::notes::Notes;
 use crate::theme::{ActiveTheme, hsla};
@@ -22,6 +22,8 @@ pub struct Workspace {
     pub(crate) tabs: Vec<Entity<Document>>,
     pub(crate) active: usize,
     pub(crate) sidebar_open: bool,
+    /// Snapshot of `Notes::recents()` for the sidebar rows, refreshed each render.
+    pub(crate) recents: Vec<sweetpad_core::index::NoteMeta>,
     window_title: String,
     _subscriptions: Vec<Subscription>,
 }
@@ -46,6 +48,7 @@ impl Workspace {
             tabs: Vec::new(),
             active: 0,
             sidebar_open: app_state(cx).settings.sidebar_open,
+            recents: Vec::new(),
             window_title: String::new(),
             _subscriptions: vec![theme_changed, notes_changed],
         };
@@ -150,6 +153,18 @@ impl Workspace {
             (self.active + n - 1) % n
         };
         self.activate_tab(ix, window, cx);
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        let state = cx.global_mut::<AppState>();
+        state.settings.sidebar_open = self.sidebar_open;
+        state.save_settings();
+        cx.notify();
+    }
+
+    fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_sidebar(cx);
     }
 
     fn on_new_note(&mut self, _: &NewNote, window: &mut Window, cx: &mut Context<Self>) {
@@ -294,6 +309,10 @@ impl Render for Workspace {
             window.set_window_title(&title);
             self.window_title = title;
         }
+        if self.sidebar_open {
+            self.recents = self.notes.read(cx).recents();
+        }
+        let recents = self.recents.len();
         let c = cx.theme().colors.clone();
         let tabs = self
             .tabs
@@ -316,6 +335,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
+            .on_action(cx.listener(Self::on_toggle_sidebar))
             .size_full()
             .flex()
             .flex_col()
@@ -329,7 +349,7 @@ impl Render for Workspace {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .when(self.sidebar_open, |d| d.child(sidebar::frame(div(), cx)))
+                    .when(self.sidebar_open, |d| d.child(sidebar::render(recents, cx)))
                     .child(self.render_editor_area(cx)),
             )
             .child(status_bar::render(status, cx))
@@ -540,5 +560,95 @@ mod tests {
         assert!(!store.plain_path(&id).exists());
         let trashed = std::fs::read_dir(store.trash_dir()).unwrap().count();
         assert_eq!(trashed, 1);
+    }
+
+    fn sidebar_titles(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        ws.read_with(cx, |ws, cx| {
+            ws.notes
+                .read(cx)
+                .recents()
+                .iter()
+                .map(sidebar::row_title)
+                .map(|t| t.to_string())
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn sidebar_lists_recents_newest_first(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("older");
+        test_support::advance_clock(1000);
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input("newer");
+        test_support::advance_clock(1000);
+        // A protected note never shows its title.
+        let locked = ws.update(cx, |ws, cx| {
+            ws.notes.update(cx, |n, cx| {
+                let id = n.create(cx);
+                n.update_meta(&id, cx, |m| m.protected = true);
+                id
+            })
+        });
+        let _ = locked;
+        assert_eq!(
+            sidebar_titles(&ws, cx),
+            ["Protected note", "newer", "older"]
+        );
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("recent-0").is_some(), "rows are rendered");
+        assert!(cx.debug_bounds("recent-2").is_some());
+    }
+
+    #[gpui::test]
+    fn clicking_recent_opens_tab(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("first");
+        test_support::advance_clock(1000);
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input("second");
+        // Stand-in for autosave (Task 27) writing the note before it is closed.
+        let id = ws.read_with(cx, |ws, cx| ws.tabs[1].read(cx).note.clone());
+        let store = sweetpad_core::store::Store::new(dir.path().to_path_buf());
+        std::fs::create_dir_all(store.notes_dir()).unwrap();
+        std::fs::write(store.plain_path(&id), "second").unwrap();
+        cx.simulate_keystrokes("ctrl-w");
+        assert_eq!(open_titles(&ws, cx), ["first"]);
+        // Recents: second (newest), first.
+        cx.run_until_parked();
+        let row = cx.debug_bounds("recent-0").expect("row rendered");
+        cx.simulate_click(row.center(), gpui::Modifiers::none());
+        assert_eq!(open_titles(&ws, cx), ["first", "second"]);
+        assert_eq!(ws.read_with(cx, |ws, _| ws.active), 1);
+        // Clicking an open note focuses its tab instead of opening it twice.
+        cx.run_until_parked();
+        let row = cx.debug_bounds("recent-1").expect("row rendered");
+        cx.simulate_click(row.center(), gpui::Modifiers::none());
+        assert_eq!(open_titles(&ws, cx).len(), 2);
+        assert_eq!(ws.read_with(cx, |ws, _| ws.active), 0);
+    }
+
+    #[gpui::test]
+    fn toggle_sidebar_hides_it(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        assert!(ws.read_with(cx, |ws, _| ws.sidebar_open));
+        assert!(cx.debug_bounds("recent-0").is_some());
+        cx.simulate_keystrokes("ctrl-b");
+        cx.run_until_parked();
+        assert!(!ws.read_with(cx, |ws, _| ws.sidebar_open));
+        assert!(cx.debug_bounds("recent-0").is_none());
+        let saved = cx.update(|_, cx| app_state(cx).settings.sidebar_open);
+        assert!(!saved, "the setting follows the toggle");
+        // Typing still goes to the editor.
+        cx.simulate_input("y");
+        assert_eq!(open_titles(&ws, cx), ["xy"]);
+        cx.simulate_keystrokes("ctrl-b");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("recent-0").is_some());
     }
 }
