@@ -1,0 +1,18 @@
+id = "dark"
+name = "Dark"
+appearance = "dark"
+
+[colors]
+background = "#1e1e1e"
+foreground = "#d4d4d4"
+muted = "#8b8b8b"
+border = "#333333"
+accent = "#4fa3ff"
+danger = "#f14c4c"
+sidebar.background = "#181818"
+tab.active_background = "#1e1e1e"
+tab.inactive_background = "#181818"
+editor.selection = "#264f78"
+editor.cursor = "#d4d4d4"
+editor.find_match = "#f2cc6066"
+status_bar.background = "#181818"
