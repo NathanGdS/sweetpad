@@ -15,4 +15,5 @@ pub mod settings;
 pub mod store;
 pub mod textfile;
 pub mod theme;
+pub mod update;
 pub mod writer;
