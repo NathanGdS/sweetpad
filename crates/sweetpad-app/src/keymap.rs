@@ -3,6 +3,7 @@
 use gpui::KeyBinding;
 
 use crate::actions::*;
+use crate::views::quick_switcher::{QUICK_SWITCHER_CONTEXT, SelectNext, SelectPrev};
 
 /// Key context of the editor element.
 pub const EDITOR_CONTEXT: &str = "Editor";
@@ -12,6 +13,10 @@ pub const WORKSPACE_CONTEXT: &str = "Workspace";
 pub fn bindings() -> Vec<KeyBinding> {
     let e = Some(EDITOR_CONTEXT);
     let w = Some(WORKSPACE_CONTEXT);
+    // Arrows in the switcher's query field move through matches. Listed after the editor
+    // bindings so they win over Editor's up/down.
+    let switcher_query = format!("{QUICK_SWITCHER_CONTEXT} > {EDITOR_CONTEXT}");
+    let q = Some(switcher_query.as_str());
     vec![
         KeyBinding::new("left", MoveLeft, e),
         KeyBinding::new("right", MoveRight, e),
@@ -63,5 +68,7 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-shift-tab", PrevTab, w),
         KeyBinding::new("ctrl-b", ToggleSidebar, w),
         KeyBinding::new("ctrl-p", QuickSwitch, w),
+        KeyBinding::new("down", SelectNext, q),
+        KeyBinding::new("up", SelectPrev, q),
     ]
 }

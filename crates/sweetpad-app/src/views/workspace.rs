@@ -7,8 +7,9 @@ use gpui::{
 };
 use sweetpad_core::ids::NoteId;
 
+use super::quick_switcher::{QuickSwitcher, QuickSwitcherEvent};
 use super::{UI_FONT, UI_TEXT_SIZE, editor_style, sidebar, status_bar, tab_bar};
-use crate::actions::{CloseTab, NewNote, NextTab, PrevTab, ToggleSidebar};
+use crate::actions::{CloseTab, NewNote, NextTab, PrevTab, QuickSwitch, ToggleSidebar};
 use crate::app_state::{AppState, app_state};
 use crate::document::{Document, DocumentEvent};
 use crate::notes::Notes;
@@ -24,6 +25,7 @@ pub struct Workspace {
     pub(crate) sidebar_open: bool,
     /// Snapshot of `Notes::recents()` for the sidebar rows, refreshed each render.
     pub(crate) recents: Vec<sweetpad_core::index::NoteMeta>,
+    pub(crate) quick_switcher: Option<(Entity<QuickSwitcher>, Subscription)>,
     window_title: String,
     _subscriptions: Vec<Subscription>,
 }
@@ -49,6 +51,7 @@ impl Workspace {
             active: 0,
             sidebar_open: app_state(cx).settings.sidebar_open,
             recents: Vec::new(),
+            quick_switcher: None,
             window_title: String::new(),
             _subscriptions: vec![theme_changed, notes_changed],
         };
@@ -165,6 +168,39 @@ impl Workspace {
 
     fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
         self.toggle_sidebar(cx);
+    }
+
+    /// Opens the quick switcher, or closes it if it is open.
+    pub fn toggle_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_switcher.is_some() {
+            self.close_quick_switcher(window, cx);
+            return;
+        }
+        let notes = self.notes.read(cx).recents();
+        let switcher = cx.new(|cx| QuickSwitcher::new(notes, window, cx));
+        let sub = cx.subscribe_in(&switcher, window, |ws, _, event, window, cx| match event {
+            QuickSwitcherEvent::Open(id) => {
+                let id = id.clone();
+                ws.quick_switcher = None;
+                ws.open_note(&id, window, cx);
+                ws.focus_active(window, cx);
+                cx.notify();
+            }
+            QuickSwitcherEvent::Dismissed => ws.close_quick_switcher(window, cx),
+        });
+        self.quick_switcher = Some((switcher, sub));
+        cx.notify();
+    }
+
+    fn close_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_switcher.take().is_some() {
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_quick_switch(&mut self, _: &QuickSwitch, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_quick_switcher(window, cx);
     }
 
     fn on_new_note(&mut self, _: &NewNote, window: &mut Window, cx: &mut Context<Self>) {
@@ -330,12 +366,14 @@ impl Render for Workspace {
         };
         div()
             .key_context(WORKSPACE_CONTEXT)
+            .relative()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_new_note))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
             .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_quick_switch))
             .size_full()
             .flex()
             .flex_col()
@@ -353,6 +391,27 @@ impl Render for Workspace {
                     .child(self.render_editor_area(cx)),
             )
             .child(status_bar::render(status, cx))
+            .when_some(
+                self.quick_switcher.as_ref().map(|(s, _)| s.clone()),
+                |d, switcher| {
+                    d.child(
+                        div()
+                            .id("switcher-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .justify_center()
+                            .pt(px(64.))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|ws, _, window, cx| {
+                                    ws.close_quick_switcher(window, cx)
+                                }),
+                            )
+                            .child(switcher),
+                    )
+                },
+            )
     }
 }
 
@@ -650,5 +709,125 @@ mod tests {
         cx.simulate_keystrokes("ctrl-b");
         cx.run_until_parked();
         assert!(cx.debug_bounds("recent-0").is_some());
+    }
+
+    fn switcher_open(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        ws.read_with(cx, |ws, _| ws.quick_switcher.is_some())
+    }
+
+    /// Notes "alpha", "beta", "gamma" (newest last); only "gamma" stays open.
+    fn three_notes(dir: &std::path::Path, ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        let store = sweetpad_core::store::Store::new(dir.to_path_buf());
+        std::fs::create_dir_all(store.notes_dir()).unwrap();
+        for (i, title) in ["alpha", "beta", "gamma"].iter().enumerate() {
+            if i > 0 {
+                cx.simulate_keystrokes("ctrl-n");
+            }
+            cx.simulate_input(title);
+            let id = ws.read_with(cx, |ws, cx| {
+                ws.active_document().unwrap().read(cx).note.clone()
+            });
+            std::fs::write(store.plain_path(&id), title).unwrap();
+            test_support::advance_clock(1000);
+        }
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.close_tab(0, window, cx);
+                ws.close_tab(0, window, cx);
+            })
+        });
+        assert_eq!(open_titles(ws, cx), ["gamma"]);
+    }
+
+    #[gpui::test]
+    fn ctrl_p_opens_and_enter_opens_note(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        three_notes(dir.path(), &ws, cx);
+        cx.simulate_keystrokes("ctrl-p");
+        assert!(switcher_open(&ws, cx));
+        cx.simulate_input("ALP");
+        cx.simulate_keystrokes("enter");
+        assert!(!switcher_open(&ws, cx));
+        assert_eq!(open_titles(&ws, cx), ["gamma", "alpha"]);
+        // Focus is in the opened note, caret at the start.
+        cx.simulate_input("!");
+        assert_eq!(open_titles(&ws, cx), ["gamma", "!alpha"]);
+    }
+
+    #[gpui::test]
+    fn arrows_pick_a_match(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        three_notes(dir.path(), &ws, cx);
+        cx.simulate_keystrokes("ctrl-p");
+        // Order is most recent first: gamma, beta, alpha.
+        cx.simulate_keystrokes("down down down"); // stops at the last row
+        cx.simulate_keystrokes("up");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(open_titles(&ws, cx), ["gamma", "beta"]);
+    }
+
+    #[gpui::test]
+    fn clicking_a_match_opens_it(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        three_notes(dir.path(), &ws, cx);
+        cx.simulate_keystrokes("ctrl-p");
+        cx.run_until_parked();
+        let row = cx.debug_bounds("switcher-2").expect("row rendered");
+        cx.simulate_click(row.center(), gpui::Modifiers::none());
+        assert!(!switcher_open(&ws, cx));
+        assert_eq!(open_titles(&ws, cx), ["gamma", "alpha"]);
+    }
+
+    #[gpui::test]
+    fn escape_closes_switcher(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("note");
+        cx.simulate_keystrokes("ctrl-p");
+        cx.simulate_input("zz");
+        cx.simulate_keystrokes("escape");
+        assert!(!switcher_open(&ws, cx));
+        // Typing goes back to the note, not the switcher.
+        cx.simulate_input("s");
+        assert_eq!(open_titles(&ws, cx), ["notes"]);
+        // Enter with no match just closes it.
+        cx.simulate_keystrokes("ctrl-p");
+        cx.simulate_input("nothing matches");
+        cx.simulate_keystrokes("enter");
+        assert!(!switcher_open(&ws, cx));
+        assert_eq!(open_titles(&ws, cx), ["notes"]);
+    }
+
+    #[gpui::test]
+    fn clicking_outside_switcher_closes_it(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_keystrokes("ctrl-p");
+        cx.run_until_parked();
+        // Inside the panel: stays open.
+        let row = cx.debug_bounds("switcher-0").expect("row rendered");
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: row.center(),
+            button: gpui::MouseButton::Left,
+            modifiers: gpui::Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        assert!(switcher_open(&ws, cx));
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: gpui::point(gpui::px(5.), gpui::px(5.)),
+            button: gpui::MouseButton::Left,
+            modifiers: gpui::Modifiers::none(),
+            click_count: 1,
+        });
+        // Outside: closes.
+        cx.simulate_click(
+            gpui::point(gpui::px(5.), gpui::px(300.)),
+            gpui::Modifiers::none(),
+        );
+        assert!(!switcher_open(&ws, cx));
     }
 }

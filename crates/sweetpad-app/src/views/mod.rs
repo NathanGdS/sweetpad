@@ -1,5 +1,6 @@
 //! Views around the editor: the workspace window and its parts.
 
+pub mod quick_switcher;
 pub mod sidebar;
 pub mod status_bar;
 pub mod tab_bar;
@@ -14,6 +15,16 @@ use crate::theme::{ActiveTheme, hsla};
 /// UI text (not note text).
 pub const UI_FONT: &str = "Segoe UI";
 pub const UI_TEXT_SIZE: Pixels = px(13.);
+
+/// Style for one-line inputs in UI chrome (switcher, password fields).
+pub fn ui_input_style(cx: &App) -> EditorStyle {
+    EditorStyle {
+        font_family: UI_FONT.into(),
+        font_size: UI_TEXT_SIZE,
+        wrap: false,
+        ..editor_style(cx)
+    }
+}
 
 /// Editor style from the active theme and the settings (font, size, wrap).
 pub fn editor_style(cx: &App) -> EditorStyle {
