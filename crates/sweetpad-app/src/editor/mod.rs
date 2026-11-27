@@ -5,9 +5,13 @@
 
 use std::ops::Range;
 
+mod element;
+mod layout;
+
 use gpui::{
-    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, Pixels, UTF16Selection, Window, canvas, div, prelude::*,
+    App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    Hsla, Pixels, Point, ScrollEvent, SharedString, UTF16Selection, Window, div, point, prelude::*,
+    px, rgba,
 };
 use sweetpad_core::buffer::Buffer;
 use sweetpad_core::history::{EditKind, History};
@@ -15,6 +19,8 @@ use sweetpad_core::selection::{Motion, Selection, move_selection};
 
 use crate::actions::*;
 use crate::keymap::EDITOR_CONTEXT;
+use element::EditorElement;
+use layout::LineLayouts;
 
 /// Spaces inserted by Tab.
 const TAB: &str = "    ";
@@ -29,6 +35,32 @@ pub enum EditorMode {
     SingleLine,
     /// Like `SingleLine`, shown as bullets, and never copied to the clipboard.
     Password,
+}
+
+/// How the editor draws text. Themes and zoom set it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditorStyle {
+    pub font_family: SharedString,
+    pub font_size: Pixels,
+    pub wrap: bool,
+    pub text: Hsla,
+    pub selection: Hsla,
+    pub cursor: Hsla,
+    pub find_match: Hsla,
+}
+
+impl Default for EditorStyle {
+    fn default() -> Self {
+        EditorStyle {
+            font_family: sweetpad_core::settings::DEFAULT_FONT_FAMILY.into(),
+            font_size: px(sweetpad_core::settings::DEFAULT_FONT_SIZE),
+            wrap: true,
+            text: rgba(0x1f2328ff).into(),
+            selection: rgba(0xb6d7ffff).into(),
+            cursor: rgba(0x1f2328ff).into(),
+            find_match: rgba(0xffd33d66).into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,8 +80,16 @@ pub struct Editor {
     marked_range: Option<Range<usize>>,
     history: History,
     read_only: bool,
-    /// Column (in chars) that Up/Down try to keep.
-    goal_column: Option<usize>,
+    /// x that Up/Down try to keep (sticky across short lines).
+    goal_x: Option<Pixels>,
+    style: EditorStyle,
+    layouts: LineLayouts,
+    scroll: Point<Pixels>,
+    last_bounds: Option<Bounds<Pixels>>,
+    /// Keep the caret in view on the next frame (set by edits and motions).
+    autoscroll_pending: bool,
+    /// Ranges drawn with the find-match color.
+    highlights: Vec<Range<usize>>,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -70,7 +110,13 @@ impl Editor {
             marked_range: None,
             history: History::default(),
             read_only: false,
-            goal_column: None,
+            goal_x: None,
+            style: EditorStyle::default(),
+            layouts: LineLayouts::default(),
+            scroll: Point::default(),
+            last_bounds: None,
+            autoscroll_pending: false,
+            highlights: Vec::new(),
         }
     }
 
@@ -88,8 +134,45 @@ impl Editor {
         self.selection = Selection::caret(0);
         self.marked_range = None;
         self.history = History::default();
-        self.goal_column = None;
+        self.goal_x = None;
+        self.layouts.invalidate_all();
+        self.scroll = Point::default();
+        self.highlights.clear();
         cx.notify();
+    }
+
+    pub fn style(&self) -> &EditorStyle {
+        &self.style
+    }
+
+    pub fn set_style(&mut self, style: EditorStyle, cx: &mut Context<Self>) {
+        if style != self.style {
+            self.style = style;
+            self.layouts.invalidate_all();
+            self.goal_x = None;
+            self.autoscroll_pending = true;
+            cx.notify();
+        }
+    }
+
+    /// Ranges painted as find matches.
+    pub fn set_highlights(&mut self, ranges: Vec<Range<usize>>, cx: &mut Context<Self>) {
+        self.highlights = ranges;
+        cx.notify();
+    }
+
+    pub fn scroll_offset(&self) -> Point<Pixels> {
+        self.scroll
+    }
+
+    /// Where the text area was last painted (window coordinates).
+    pub fn last_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.last_bounds
+    }
+
+    /// Lines shaped so far; a repaint with unchanged text must not add to it.
+    pub fn shape_count(&self) -> usize {
+        self.layouts.shape_count()
     }
 
     pub fn selection(&self) -> Selection {
@@ -101,7 +184,8 @@ impl Editor {
             anchor: self.buffer.clip(selection.anchor),
             head: self.buffer.clip(selection.head),
         };
-        self.goal_column = None;
+        self.goal_x = None;
+        self.autoscroll_pending = true;
         self.select(selection, cx);
     }
 
@@ -146,10 +230,19 @@ impl Editor {
             return false;
         }
         let before = self.selection;
+        let first_line = self.buffer.offset_to_point(range.start).line;
+        let old_last_line = self.buffer.offset_to_point(range.end).line;
         let edit = self.buffer.replace(range.clone(), text);
+        let new_last_line = self.buffer.offset_to_point(range.start + text.len()).line;
+        self.layouts.splice(
+            &self.buffer,
+            first_line..old_last_line + 1,
+            new_last_line - first_line + 1,
+        );
         self.selection = Selection::caret(range.start + text.len());
         self.marked_range = None;
-        self.goal_column = None;
+        self.goal_x = None;
+        self.autoscroll_pending = true;
         self.history
             .record(edit, before, self.selection, kind, now_ms());
         cx.emit(EditorEvent::Edited);
@@ -198,54 +291,66 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.goal_column = None;
+        self.goal_x = None;
+        self.autoscroll_pending = true;
         let selection = move_selection(&self.buffer, self.selection, motion, extend);
         self.select_from_action(selection, window, cx);
     }
 
-    /// Moves `lines` logical lines up (negative) or down, keeping the goal column.
-    fn vertical(
-        &mut self,
-        lines: isize,
-        extend: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !extend && !self.selection.is_empty() && lines != 0 {
-            let edge = if lines < 0 {
+    /// Moves `rows` visual rows up (negative) or down, keeping the goal x.
+    fn vertical(&mut self, rows: isize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !extend && !self.selection.is_empty() {
+            let edge = if rows < 0 {
                 self.selection.range().start
             } else {
                 self.selection.range().end
             };
             self.selection = Selection::caret(edge);
         }
-        let head = self.selection.head;
-        let point = self.buffer.offset_to_point(head);
-        let line_start = self.buffer.line_range(point.line).start;
-        let goal = *self
-            .goal_column
-            .get_or_insert_with(|| self.buffer.slice(line_start..head).chars().count());
-        let last_line = self.buffer.line_count() - 1;
-        let target_line = point.line as isize + lines;
-        let new_head = if target_line < 0 {
-            0
-        } else if target_line as usize > last_line {
-            self.buffer.len()
-        } else {
-            let range = self.buffer.line_range(target_line as usize);
-            let line = self.buffer.slice(range.clone());
-            let column = line.char_indices().nth(goal).map_or(line.len(), |(i, _)| i);
-            self.buffer.clip(range.start + column)
+        self.sync_layouts(window);
+        let goal = match self.goal_x {
+            Some(x) => x,
+            None => self.caret_x(self.selection.head, window),
         };
+        let mut head = self.selection.head;
+        for _ in 0..rows.unsigned_abs() {
+            let next = self.visual_step(head, rows > 0, goal, window);
+            if next == head {
+                break;
+            }
+            head = next;
+        }
         let selection = if extend {
             Selection {
                 anchor: self.selection.anchor,
-                head: new_head,
+                head,
             }
         } else {
-            Selection::caret(new_head)
+            Selection::caret(head)
         };
+        self.autoscroll_pending = true;
         self.select_from_action(selection, window, cx);
+        self.goal_x = Some(goal);
+    }
+
+    fn page(&mut self, down: bool, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.page_rows();
+        let delta = self.line_height() * rows as f32;
+        self.scroll.y += if down { delta } else { -delta };
+        self.clamp_scroll();
+        let signed = if down {
+            rows as isize
+        } else {
+            -(rows as isize)
+        };
+        self.vertical(signed, extend, window, cx);
+    }
+
+    fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(self.line_height());
+        self.scroll = point(self.scroll.x - delta.x, self.scroll.y - delta.y);
+        self.clamp_scroll();
+        cx.notify();
     }
 
     fn delete_to(
@@ -301,10 +406,10 @@ impl Editor {
         self.motion(Motion::DocEnd, false, w, cx);
     }
     fn page_up(&mut self, _: &PageUp, w: &mut Window, cx: &mut Context<Self>) {
-        self.vertical(-(FALLBACK_PAGE_LINES as isize), false, w, cx);
+        self.page(false, false, w, cx);
     }
     fn page_down(&mut self, _: &PageDown, w: &mut Window, cx: &mut Context<Self>) {
-        self.vertical(FALLBACK_PAGE_LINES as isize, false, w, cx);
+        self.page(true, false, w, cx);
     }
     fn select_left(&mut self, _: &SelectLeft, w: &mut Window, cx: &mut Context<Self>) {
         self.motion(Motion::Left, true, w, cx);
@@ -337,13 +442,13 @@ impl Editor {
         self.motion(Motion::DocEnd, true, w, cx);
     }
     fn select_page_up(&mut self, _: &SelectPageUp, w: &mut Window, cx: &mut Context<Self>) {
-        self.vertical(-(FALLBACK_PAGE_LINES as isize), true, w, cx);
+        self.page(false, true, w, cx);
     }
     fn select_page_down(&mut self, _: &SelectPageDown, w: &mut Window, cx: &mut Context<Self>) {
-        self.vertical(FALLBACK_PAGE_LINES as isize, true, w, cx);
+        self.page(true, true, w, cx);
     }
     fn select_all(&mut self, _: &SelectAll, w: &mut Window, cx: &mut Context<Self>) {
-        self.goal_column = None;
+        self.goal_x = None;
         let all = Selection {
             anchor: 0,
             head: self.buffer.len(),
@@ -442,7 +547,9 @@ impl Editor {
             head: self.buffer.clip(selection.head),
         };
         self.marked_range = None;
-        self.goal_column = None;
+        self.goal_x = None;
+        self.layouts.invalidate_all();
+        self.autoscroll_pending = true;
         cx.emit(EditorEvent::Edited);
         cx.notify();
         w.notify_text_input_changed(&self.focus_handle);
@@ -547,21 +654,33 @@ impl EntityInputHandler for Editor {
 
     fn bounds_for_range(
         &mut self,
-        _range_utf16: Range<usize>,
-        _element_bounds: Bounds<Pixels>,
-        _: &mut Window,
+        range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        None
+        let range = self.range_from_utf16(&range_utf16);
+        let lh = self.line_height();
+        let origin = element_bounds.origin - self.scroll;
+        let start = self.position_for_offset(range.start, window);
+        let end = self.position_for_offset(range.end, window);
+        let end_x = if end.y == start.y { end.x } else { start.x };
+        Some(Bounds::from_corners(
+            origin + start,
+            origin + point(end_x, start.y + lh),
+        ))
     }
 
     fn character_index_for_point(
         &mut self,
-        _point: gpui::Point<Pixels>,
-        _: &mut Window,
+        point: Point<Pixels>,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        None
+        let bounds = self.last_bounds?;
+        let local = point - bounds.origin + self.scroll;
+        let offset = self.offset_for_position(local, window);
+        Some(self.buffer.offset_to_utf16(offset))
     }
 
     fn set_selected_text_range(
@@ -571,7 +690,7 @@ impl EntityInputHandler for Editor {
         cx: &mut Context<Self>,
     ) {
         let range = self.range_from_utf16(&range_utf16);
-        self.goal_column = None;
+        self.goal_x = None;
         self.select(
             Selection {
                 anchor: range.start,
@@ -593,8 +712,6 @@ impl EntityInputHandler for Editor {
 
 impl Render for Editor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let entity = cx.entity();
-        let focus = self.focus_handle.clone();
         div()
             .id("editor")
             .key_context(EDITOR_CONTEXT)
@@ -639,17 +756,8 @@ impl Render for Editor {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
-            .child(self.display_text())
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, cx| {
-                        window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
-                    },
-                )
-                .absolute()
-                .size_full(),
-            )
+            .on_scroll(cx.listener(Self::on_scroll))
+            .child(EditorElement::new(cx.entity()))
     }
 }
 

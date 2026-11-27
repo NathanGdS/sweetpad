@@ -1,7 +1,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{ClipboardItem, Entity, EntityInputHandler, TestAppContext, VisualTestContext};
+use gpui::{
+    ClipboardItem, Context, Entity, EntityInputHandler, Pixels, TestAppContext, VisualTestContext,
+    Window, div, point, px,
+};
 use sweetpad_core::selection::Selection;
 
 use super::*;
@@ -267,4 +270,176 @@ fn replace_selection_api(cx: &mut TestAppContext) {
     assert_eq!(text(&view, cx), "one 2");
     cx.simulate_keystrokes("ctrl-z");
     assert_eq!(text(&view, cx), "one two");
+}
+
+// ---- layout, painting and scrolling (Task 18) -------------------------------------
+
+struct Host {
+    editor: Entity<Editor>,
+    width: Pixels,
+    height: Pixels,
+}
+
+impl Render for Host {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(self.width)
+            .h(self.height)
+            .child(self.editor.clone())
+    }
+}
+
+/// An editor in a fixed-size box, focused, with the default key bindings.
+fn hosted<'a>(
+    cx: &'a mut TestAppContext,
+    text: &str,
+    width: f32,
+    height: f32,
+) -> (Entity<Editor>, &'a mut VisualTestContext) {
+    cx.update(|cx| cx.bind_keys(crate::keymap::bindings()));
+    let text = text.to_string();
+    let (host, cx) = cx.add_window_view(move |_, cx| Host {
+        editor: cx.new(|cx| Editor::new(EditorMode::MultiLine, &text, cx)),
+        width: px(width),
+        height: px(height),
+    });
+    let view = host.read_with(cx, |h, _| h.editor.clone());
+    let handle = view.read_with(cx, |e, _| e.focus_handle.clone());
+    cx.update(|window, cx| handle.focus(window, cx));
+    cx.run_until_parked();
+    (view, cx)
+}
+
+fn caret(view: &Entity<Editor>, cx: &mut VisualTestContext) -> usize {
+    view.read_with(cx, |e, _| e.selection().head)
+}
+
+#[gpui::test]
+fn paints_and_reports_bounds(cx: &mut TestAppContext) {
+    let (view, cx) = hosted(cx, "hello", 400., 300.);
+    let bounds = view.read_with(cx, |e, _| e.last_bounds());
+    let bounds = bounds.expect("editor was painted");
+    assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.));
+}
+
+#[gpui::test]
+fn down_moves_by_visual_row_with_wrap(cx: &mut TestAppContext) {
+    let text = format!("{}\nb", "a".repeat(200));
+    let (view, cx) = hosted(cx, &text, 200., 300.);
+    cx.simulate_keystrokes("ctrl-home down");
+    let after = caret(&view, cx);
+    assert!(
+        after > 0 && after < 200,
+        "stayed on the wrapped line: {after}"
+    );
+    cx.simulate_keystrokes("up");
+    assert_eq!(caret(&view, cx), 0);
+}
+
+#[gpui::test]
+fn goal_column_is_sticky(cx: &mut TestAppContext) {
+    let (view, cx) = hosted(cx, "long line\nx\nlong line", 400., 300.);
+    cx.simulate_keystrokes("ctrl-home");
+    for _ in 0..8 {
+        cx.simulate_keystrokes("right");
+    }
+    cx.simulate_keystrokes("down");
+    assert_eq!(caret(&view, cx), 11, "clamped to the end of \"x\"");
+    cx.simulate_keystrokes("down");
+    assert_eq!(caret(&view, cx), 20, "back to column 8");
+}
+
+#[gpui::test]
+fn typing_at_bottom_autoscrolls(cx: &mut TestAppContext) {
+    let text: Vec<String> = (0..200).map(|i| format!("line {i}")).collect();
+    let (view, cx) = hosted(cx, &text.join("\n"), 400., 200.);
+    assert_eq!(view.read_with(cx, |e, _| e.scroll_offset().y), px(0.));
+    cx.simulate_keystrokes("ctrl-end");
+    cx.simulate_input("x");
+    let (scroll, bounds) = view.read_with(cx, |e, _| (e.scroll_offset(), e.last_bounds().unwrap()));
+    assert!(scroll.y > px(0.), "scrolled down");
+    let caret_bounds = view.update_in(cx, |e, window, cx| {
+        let len = e.text_length_utf16(window, cx).unwrap();
+        e.bounds_for_range(len..len, bounds, window, cx)
+    });
+    let caret_bounds = caret_bounds.expect("caret has bounds");
+    assert!(
+        caret_bounds.top() >= bounds.top() && caret_bounds.bottom() <= bounds.bottom(),
+        "caret {caret_bounds:?} inside {bounds:?}"
+    );
+}
+
+#[gpui::test]
+fn wheel_scroll_is_clamped(cx: &mut TestAppContext) {
+    let text: Vec<String> = (0..50).map(|i| format!("line {i}")).collect();
+    let (view, cx) = hosted(cx, &text.join("\n"), 400., 200.);
+    let bounds = view.read_with(cx, |e, _| e.last_bounds().unwrap());
+    let scroll = |cx: &mut VisualTestContext, dy: f32| {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: bounds.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(dy))),
+            ..Default::default()
+        });
+    };
+    scroll(cx, -100_000.);
+    let (y, max) = view.update(cx, |e, _| (e.scroll_offset().y, e.max_scroll().y));
+    assert!(max > px(0.));
+    assert_eq!(y, max, "clamped at the bottom");
+    scroll(cx, 100_000.);
+    assert_eq!(view.read_with(cx, |e, _| e.scroll_offset().y), px(0.));
+}
+
+#[gpui::test]
+fn long_single_line_lays_out_once(cx: &mut TestAppContext) {
+    let (view, cx) = hosted(cx, &"a".repeat(200_000), 400., 300.);
+    let first = view.read_with(cx, |e, _| e.shape_count());
+    assert!(first >= 1);
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |e, _| e.shape_count()),
+        first,
+        "cache hit"
+    );
+}
+
+#[gpui::test]
+fn edit_reshapes_only_changed_line(cx: &mut TestAppContext) {
+    let (view, cx) = hosted(cx, "one\ntwo\nthree", 400., 300.);
+    let before = view.read_with(cx, |e, _| e.shape_count());
+    cx.simulate_keystrokes("ctrl-home");
+    cx.simulate_input("x");
+    assert_eq!(view.read_with(cx, |e, _| e.shape_count()), before + 1);
+}
+
+#[gpui::test]
+fn wrap_off_scrolls_horizontally(cx: &mut TestAppContext) {
+    let (view, cx) = hosted(cx, &"a".repeat(300), 200., 300.);
+    view.update(cx, |e, cx| {
+        let style = EditorStyle {
+            wrap: false,
+            ..e.style().clone()
+        };
+        e.set_style(style, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-end");
+    let scroll = view.read_with(cx, |e, _| e.scroll_offset());
+    assert!(scroll.x > px(0.), "{scroll:?}");
+    cx.simulate_keystrokes("ctrl-home");
+    assert_eq!(view.read_with(cx, |e, _| e.scroll_offset().x), px(0.));
+}
+
+#[gpui::test]
+fn page_down_moves_a_screen(cx: &mut TestAppContext) {
+    let text: Vec<String> = (0..100).map(|i| format!("{i}")).collect();
+    let (view, cx) = hosted(cx, &text.join("\n"), 400., 200.);
+    cx.simulate_keystrokes("ctrl-home pagedown");
+    let line = view.read_with(cx, |e, _| e.buffer.offset_to_point(e.selection().head).line);
+    let lh = view.read_with(cx, |e, _| e.line_height());
+    let bounds = view.read_with(cx, |e, _| e.last_bounds().unwrap());
+    let expected = ((bounds.size.height - lh) / lh).floor() as usize;
+    assert_eq!(line, expected.max(1));
+    cx.simulate_keystrokes("pageup");
+    assert_eq!(caret(&view, cx), 0);
 }
