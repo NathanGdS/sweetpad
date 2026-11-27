@@ -8,6 +8,8 @@ pub mod keymap;
 pub mod logging;
 pub mod notes;
 pub mod persistence;
+#[cfg(windows)]
+pub mod single_instance;
 pub mod startup;
 #[cfg(test)]
 pub mod test_support;
@@ -55,11 +57,23 @@ impl Options {
 
 /// Starts the app and blocks until it quits.
 pub fn run(options: Options) {
+    let root = options
+        .data_dir
+        .clone()
+        .unwrap_or_else(sweetpad_core::store::Store::default_root);
+    #[cfg(windows)]
+    let instance = match single_instance::SingleInstance::acquire(&root) {
+        single_instance::Acquired::First(instance) => instance,
+        single_instance::Acquired::Second => {
+            // Never run two writers on one data folder: hand over and leave, even if the
+            // first instance did not answer (it may be closing).
+            if let Err(e) = single_instance::signal_first(&root) {
+                eprintln!("SweetPad is already running but did not respond: {e}");
+            }
+            return;
+        }
+    };
     gpui_platform::application().run(move |cx: &mut App| {
-        let root = options
-            .data_dir
-            .clone()
-            .unwrap_or_else(sweetpad_core::store::Store::default_root);
         let state = AppState::new(root);
         logging::init(&state.store.logs_dir());
         log::info!("SweetPad {VERSION} starting");
@@ -74,34 +88,52 @@ pub fn run(options: Options) {
             });
         let measure = options.measure_startup;
         let exit_after_first_frame = options.exit_after_first_frame;
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(window_bounds),
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("SweetPad".into()),
+        let main_window = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(window_bounds),
+                    titlebar: Some(gpui::TitlebarOptions {
+                        title: Some("SweetPad".into()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            },
-            |window, cx| {
-                if measure || exit_after_first_frame {
-                    window.on_next_frame(move |_, cx| {
-                        let ms = startup::StartupTimer::from_process_start().elapsed_ms();
-                        if measure {
-                            use std::io::Write;
-                            let line = startup::StartupTimer::report_line(ms);
-                            let _ = writeln!(std::io::stdout(), "{line}");
-                            log::info!("{line}");
-                        }
-                        if exit_after_first_frame {
-                            cx.quit();
-                        }
-                    });
+                },
+                |window, cx| {
+                    if measure || exit_after_first_frame {
+                        window.on_next_frame(move |_, cx| {
+                            let ms = startup::StartupTimer::from_process_start().elapsed_ms();
+                            if measure {
+                                use std::io::Write;
+                                let line = startup::StartupTimer::report_line(ms);
+                                let _ = writeln!(std::io::stdout(), "{line}");
+                                log::info!("{line}");
+                            }
+                            if exit_after_first_frame {
+                                cx.quit();
+                            }
+                        });
+                    }
+                    cx.new(|cx| Workspace::new(window, cx))
+                },
+            )
+            .expect("failed to open the main window");
+        #[cfg(windows)]
+        {
+            // A second launch asks this one to come to the front.
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+            instance.listen(move || {
+                let _ = tx.unbounded_send(());
+            });
+            cx.spawn(async move |cx| {
+                use futures::StreamExt;
+                while rx.next().await.is_some() {
+                    main_window
+                        .update(cx, |_, window, _| window.activate_window())
+                        .ok();
                 }
-                cx.new(|cx| Workspace::new(window, cx))
-            },
-        )
-        .expect("failed to open the main window");
+            })
+            .detach();
+        }
         persistence::start_background_jobs(cx);
         cx.activate(true);
         // Last chance to get every note on disk.
