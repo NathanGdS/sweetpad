@@ -1,6 +1,7 @@
 //! Views around the editor: the workspace window and its parts.
 
 pub mod dialog;
+pub mod find_bar;
 pub mod menu;
 pub mod quick_switcher;
 pub mod sidebar;

@@ -59,3 +59,5 @@ actions!(
         DeleteNote,
     ]
 );
+
+actions!(view, [ZoomIn, ZoomOut, ZoomReset, ToggleWordWrap]);

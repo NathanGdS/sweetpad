@@ -1,19 +1,22 @@
 //! The main window: tab bar, recents sidebar, the active note's editor, status bar.
 
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
     Window, div, prelude::FluentBuilder, px,
 };
 use sweetpad_core::ids::NoteId;
 use sweetpad_core::session::{Session, TabState, WindowState};
+use sweetpad_core::settings::{DEFAULT_FONT_SIZE, Settings};
 
 use super::dialog::{ConfirmDialog, DialogEvent};
+use super::find_bar::{FindBar, FindBarEvent, FindNext, FindPrev, OpenFind};
 use super::menu::{Menu, MenuEvent, MenuItem};
 use super::quick_switcher::{QuickSwitcher, QuickSwitcherEvent};
 use super::{UI_FONT, UI_TEXT_SIZE, editor_style, sidebar, status_bar, tab_bar};
 use crate::actions::{
     CloseTab, DeleteNote, NewNote, NextTab, PrevTab, QuickSwitch, ToggleMenu, ToggleSidebar,
+    ToggleWordWrap, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::app_state::{AppState, app_state};
 use crate::document::{Document, DocumentEvent};
@@ -21,6 +24,9 @@ use crate::notes::Notes;
 use crate::theme::{ActiveTheme, hsla};
 
 pub use crate::keymap::WORKSPACE_CONTEXT;
+
+/// Font size change per zoom step, in pixels.
+const ZOOM_STEP: f32 = 1.0;
 
 pub struct Workspace {
     focus_handle: FocusHandle,
@@ -33,6 +39,9 @@ pub struct Workspace {
     pub(crate) quick_switcher: Option<(Entity<QuickSwitcher>, Subscription)>,
     pub(crate) menu: Option<(Entity<Menu>, Subscription)>,
     pub(crate) dialog: Option<(Entity<ConfirmDialog>, Subscription)>,
+    pub(crate) find_bar: Option<(Entity<FindBar>, Subscription)>,
+    /// The last find query, for F3 with the bar closed.
+    last_query: String,
     /// The active note's last write failed.
     save_failed: bool,
     /// Poll ticks each open note has been failing for (retry every other tick).
@@ -72,6 +81,8 @@ impl Workspace {
             quick_switcher: None,
             menu: None,
             dialog: None,
+            find_bar: None,
+            last_query: String::new(),
             save_failed: false,
             failing_ticks: Default::default(),
             _save_poll: Task::ready(()),
@@ -266,6 +277,7 @@ impl Workspace {
         self.tabs.insert(ix, doc);
         self.active = ix;
         self.focus_active(window, cx);
+        self.refresh_find(cx);
         self.session_changed(cx);
         cx.notify();
     }
@@ -338,6 +350,7 @@ impl Workspace {
         }
         self.session_changed(cx);
         self.focus_active(window, cx);
+        self.refresh_find(cx);
         cx.notify();
         Some(doc)
     }
@@ -365,6 +378,36 @@ impl Workspace {
 
     fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
         self.toggle_sidebar(cx);
+    }
+
+    /// Changes the editor settings, saves them and restyles every open editor.
+    fn update_editor_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
+        let state = cx.global_mut::<AppState>();
+        f(&mut state.settings);
+        state.settings = state.settings.clone().clamped();
+        state.save_settings();
+        let style = editor_style(cx);
+        for doc in &self.tabs {
+            let editor = doc.read(cx).editor.clone();
+            editor.update(cx, |editor, cx| editor.set_style(style.clone(), cx));
+        }
+        cx.notify();
+    }
+
+    fn on_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        self.update_editor_settings(cx, |s| s.font_size += ZOOM_STEP);
+    }
+
+    fn on_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.update_editor_settings(cx, |s| s.font_size -= ZOOM_STEP);
+    }
+
+    fn on_zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
+        self.update_editor_settings(cx, |s| s.font_size = DEFAULT_FONT_SIZE);
+    }
+
+    fn on_toggle_word_wrap(&mut self, _: &ToggleWordWrap, _: &mut Window, cx: &mut Context<Self>) {
+        self.update_editor_settings(cx, |s| s.word_wrap = !s.word_wrap);
     }
 
     /// Opens the quick switcher, or closes it if it is open.
@@ -396,7 +439,12 @@ impl Workspace {
         }
     }
 
-    fn menu_items(&self) -> Vec<MenuItem> {
+    fn menu_items(&self, cx: &App) -> Vec<MenuItem> {
+        let wrap_label = if app_state(cx).settings.word_wrap {
+            "Turn off word wrap"
+        } else {
+            "Turn on word wrap"
+        };
         let no_note = self.active_document().is_none().then_some("No note open");
         vec![
             MenuItem {
@@ -404,6 +452,13 @@ impl Workspace {
                 label: "New note".into(),
                 shortcut: Some("Ctrl+N"),
                 action: Box::new(NewNote),
+                disabled: None,
+            },
+            MenuItem {
+                id: "word-wrap",
+                label: wrap_label.into(),
+                shortcut: Some("Alt+Z"),
+                action: Box::new(ToggleWordWrap),
                 disabled: None,
             },
             MenuItem {
@@ -422,7 +477,7 @@ impl Workspace {
             self.close_menu(window, cx);
             return;
         }
-        let items = self.menu_items();
+        let items = self.menu_items(cx);
         let menu = cx.new(|cx| Menu::new(items, window, cx));
         let sub = cx.subscribe_in(&menu, window, |ws, _, event, window, cx| match event {
             MenuEvent::Picked(action) => {
@@ -475,6 +530,132 @@ impl Workspace {
 
     fn on_delete_note(&mut self, _: &DeleteNote, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_delete_active(window, cx);
+    }
+
+    /// Opens the find bar (or refocuses it), prefilled with a one-line selection.
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.active_document().and_then(|doc| {
+            let editor = doc.read(cx).editor.read(cx);
+            let text = &editor.text()[editor.selection().range()];
+            (!text.is_empty() && !text.contains('\n')).then(|| text.to_string())
+        });
+        let initial = selected.unwrap_or_else(|| self.last_query.clone());
+        if let Some((bar, _)) = &self.find_bar {
+            bar.update(cx, |bar, cx| bar.focus(&initial, window, cx));
+        } else {
+            let bar = cx.new(|cx| FindBar::new(&initial, window, cx));
+            let sub = cx.subscribe_in(&bar, window, |ws, _, event, window, cx| match event {
+                FindBarEvent::QueryChanged => ws.search(Search::FromCaret, cx),
+                FindBarEvent::Next => ws.search(Search::Next, cx),
+                FindBarEvent::Close => ws.close_find(window, cx),
+            });
+            self.find_bar = Some((bar, sub));
+        }
+        self.search(Search::FromCaret, cx);
+        cx.notify();
+    }
+
+    pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_bar.take().is_some() {
+            self.clear_highlights(cx);
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn clear_highlights(&mut self, cx: &mut Context<Self>) {
+        for doc in &self.tabs {
+            let editor = doc.read(cx).editor.clone();
+            if !editor.read(cx).highlights().is_empty() {
+                editor.update(cx, |e, cx| e.set_highlights(Vec::new(), cx));
+            }
+        }
+    }
+
+    /// Runs the query against the active note and moves to a match as `how` says.
+    fn search(&mut self, how: Search, cx: &mut Context<Self>) {
+        let bar = self.find_bar.as_ref().map(|(bar, _)| bar.clone());
+        let query = match &bar {
+            Some(bar) => bar.read(cx).query(cx),
+            None => self.last_query.clone(),
+        };
+        self.last_query = query.clone();
+        let Some(doc) = self.active_document() else {
+            return;
+        };
+        let editor = doc.read(cx).editor.clone();
+        let (matches, selection) = {
+            let editor = editor.read(cx);
+            let matches = if query.is_empty() {
+                Vec::new()
+            } else {
+                sweetpad_core::find::find_all(editor.text(), &query, false)
+            };
+            (matches, editor.selection().range())
+        };
+        let active = if matches.is_empty() {
+            None
+        } else {
+            match how {
+                Search::FromCaret => Some(
+                    matches
+                        .iter()
+                        .position(|m| m.start >= selection.start)
+                        .unwrap_or(0),
+                ),
+                Search::Next => sweetpad_core::find::next_match(&matches, selection.start),
+                Search::Prev => sweetpad_core::find::prev_match(&matches, selection.start),
+                Search::Keep => matches.iter().position(|m| *m == selection),
+            }
+        };
+        let show = bar.is_some();
+        editor.update(cx, |editor, cx| {
+            if let Some(m) = active.and_then(|i| matches.get(i))
+                && how != Search::Keep
+            {
+                editor.set_selection(
+                    sweetpad_core::selection::Selection {
+                        anchor: m.start,
+                        head: m.end,
+                    },
+                    cx,
+                );
+            }
+            if show {
+                editor.set_highlights(matches.clone(), cx);
+            }
+        });
+        if let Some(bar) = bar {
+            bar.update(cx, |bar, cx| bar.set_results(&matches, active, cx));
+        }
+    }
+
+    /// After the active tab changed: move highlights and counts to the new note.
+    fn refresh_find(&mut self, cx: &mut Context<Self>) {
+        if self.find_bar.is_some() {
+            self.clear_highlights(cx);
+            self.search(Search::Keep, cx);
+        }
+    }
+
+    fn on_open_find(&mut self, _: &OpenFind, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(window, cx);
+    }
+
+    fn on_find_next(&mut self, _: &FindNext, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_bar.is_none() && self.last_query.is_empty() {
+            self.open_find(window, cx);
+        } else {
+            self.search(Search::Next, cx);
+        }
+    }
+
+    fn on_find_prev(&mut self, _: &FindPrev, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_bar.is_none() && self.last_query.is_empty() {
+            self.open_find(window, cx);
+        } else {
+            self.search(Search::Prev, cx);
+        }
     }
 
     fn on_quick_switch(&mut self, _: &QuickSwitch, window: &mut Window, cx: &mut Context<Self>) {
@@ -536,6 +717,9 @@ impl Workspace {
                 };
                 ws.notes
                     .update(cx, |notes, cx| notes.touch(&id, Some(title), cx));
+                if ws.active_document() == Some(&doc) {
+                    ws.refresh_find(cx);
+                }
             }
         });
         self.doc_subscriptions
@@ -556,6 +740,7 @@ impl Workspace {
             }
             self.active = ix;
             self.focus_active(window, cx);
+            self.refresh_find(cx);
             self.session_changed(cx);
             cx.notify();
         }
@@ -611,6 +796,10 @@ impl Workspace {
             .min_w_0()
             .h_full()
             .bg(hsla(c.background))
+            .when_some(
+                self.find_bar.as_ref().map(|(bar, _)| bar.clone()),
+                |d, bar| d.child(bar),
+            )
             .map(|d| match self.active_document() {
                 Some(doc) => d
                     .pl(px(16.))
@@ -639,6 +828,16 @@ impl Workspace {
                     ),
             })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Search {
+    /// The first match at or after the caret (typing in the query).
+    FromCaret,
+    Next,
+    Prev,
+    /// Recount without moving the caret (the note or the tab changed).
+    Keep,
 }
 
 /// A note's text; a note that was never saved is empty.
@@ -684,9 +883,16 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
             .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_zoom_reset))
+            .on_action(cx.listener(Self::on_toggle_word_wrap))
             .on_action(cx.listener(Self::on_quick_switch))
             .on_action(cx.listener(Self::on_toggle_menu))
             .on_action(cx.listener(Self::on_delete_note))
+            .on_action(cx.listener(Self::on_open_find))
+            .on_action(cx.listener(Self::on_find_next))
+            .on_action(cx.listener(Self::on_find_prev))
             .size_full()
             .flex()
             .flex_col()
@@ -1338,5 +1544,90 @@ mod tests {
             cx.simulate_keystrokes("ctrl-w");
         }
         assert_eq!(ws.read_with(cx, |ws, _| ws.doc_subscriptions.len()), base);
+    }
+
+    fn editor_styles(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<(f32, bool)> {
+        ws.read_with(cx, |ws, cx| {
+            ws.tabs
+                .iter()
+                .map(|d| {
+                    let style = d.read(cx).editor.read(cx).style();
+                    (style.font_size.as_f32(), style.wrap)
+                })
+                .collect()
+        })
+    }
+
+    fn saved_settings(cx: &mut VisualTestContext) -> sweetpad_core::settings::Settings {
+        let path = cx.update(|_, cx| {
+            test_support::flush_app(cx);
+            app_state(cx).store.settings_path()
+        });
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[gpui::test]
+    fn zoom_in_out_reset_clamped(cx: &mut TestAppContext) {
+        use sweetpad_core::settings::{DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_keystrokes("ctrl-n");
+        let size = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            let styles = editor_styles(ws, cx);
+            assert!(styles.windows(2).all(|w| w[0] == w[1]), "all tabs agree");
+            styles[0].0
+        };
+        assert_eq!(size(&ws, cx), DEFAULT_FONT_SIZE);
+        cx.simulate_keystrokes("ctrl-=");
+        assert_eq!(size(&ws, cx), DEFAULT_FONT_SIZE + 1.);
+        cx.simulate_keystrokes("ctrl-+");
+        assert_eq!(size(&ws, cx), DEFAULT_FONT_SIZE + 2.);
+        cx.simulate_keystrokes("ctrl--");
+        assert_eq!(size(&ws, cx), DEFAULT_FONT_SIZE + 1.);
+        // A tab opened now gets the zoomed size too.
+        cx.simulate_keystrokes("ctrl-n");
+        assert_eq!(size(&ws, cx), DEFAULT_FONT_SIZE + 1.);
+        assert_eq!(saved_settings(cx).font_size, DEFAULT_FONT_SIZE + 1.);
+        for _ in 0..60 {
+            cx.simulate_keystrokes("ctrl-=");
+        }
+        assert_eq!(size(&ws, cx), MAX_FONT_SIZE);
+        for _ in 0..60 {
+            cx.simulate_keystrokes("ctrl--");
+        }
+        assert_eq!(size(&ws, cx), MIN_FONT_SIZE);
+        cx.simulate_keystrokes("ctrl-0");
+        assert_eq!(size(&ws, cx), DEFAULT_FONT_SIZE);
+        assert_eq!(saved_settings(cx).font_size, DEFAULT_FONT_SIZE);
+    }
+
+    #[gpui::test]
+    fn toggle_wrap_applies_to_all_tabs_and_persists(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_keystrokes("ctrl-n");
+        assert!(
+            editor_styles(&ws, cx).iter().all(|s| s.1),
+            "wrap is on by default"
+        );
+        cx.simulate_keystrokes("alt-z");
+        assert!(editor_styles(&ws, cx).iter().all(|s| !s.1));
+        assert!(!saved_settings(cx).word_wrap);
+        cx.simulate_keystrokes("ctrl-n");
+        assert!(
+            editor_styles(&ws, cx).iter().all(|s| !s.1),
+            "new tabs follow"
+        );
+        // The menu entry toggles it back.
+        cx.simulate_keystrokes("ctrl-n");
+        ws.update_in(cx, |ws, window, cx| ws.toggle_menu(window, cx));
+        cx.run_until_parked();
+        let item = cx
+            .debug_bounds("menu-item-word-wrap")
+            .expect("menu has word wrap");
+        cx.simulate_click(item.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(editor_styles(&ws, cx).iter().all(|s| s.1));
+        assert!(saved_settings(cx).word_wrap);
     }
 }

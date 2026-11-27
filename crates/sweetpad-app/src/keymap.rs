@@ -4,6 +4,7 @@ use gpui::KeyBinding;
 
 use crate::actions::*;
 use crate::views::dialog::DIALOG_CONTEXT;
+use crate::views::find_bar::{FIND_BAR_CONTEXT, FindNext, FindPrev, OpenFind};
 use crate::views::menu::{self, MENU_CONTEXT};
 use crate::views::quick_switcher::{QUICK_SWITCHER_CONTEXT, SelectNext, SelectPrev};
 
@@ -21,6 +22,8 @@ pub fn bindings() -> Vec<KeyBinding> {
     let q = Some(switcher_query.as_str());
     let m = Some(MENU_CONTEXT);
     let d = Some(DIALOG_CONTEXT);
+    let find_query = format!("{FIND_BAR_CONTEXT} > {EDITOR_CONTEXT}");
+    let f = Some(find_query.as_str());
     vec![
         KeyBinding::new("left", MoveLeft, e),
         KeyBinding::new("right", MoveRight, e),
@@ -71,6 +74,11 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-tab", NextTab, w),
         KeyBinding::new("ctrl-shift-tab", PrevTab, w),
         KeyBinding::new("ctrl-b", ToggleSidebar, w),
+        KeyBinding::new("ctrl-=", ZoomIn, w),
+        KeyBinding::new("ctrl-+", ZoomIn, w),
+        KeyBinding::new("ctrl--", ZoomOut, w),
+        KeyBinding::new("ctrl-0", ZoomReset, w),
+        KeyBinding::new("alt-z", ToggleWordWrap, w),
         KeyBinding::new("ctrl-p", QuickSwitch, w),
         KeyBinding::new("down", SelectNext, q),
         KeyBinding::new("up", SelectPrev, q),
@@ -78,6 +86,10 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("up", menu::SelectPrev, m),
         KeyBinding::new("enter", Confirm, m),
         KeyBinding::new("escape", Cancel, m),
+        KeyBinding::new("ctrl-f", OpenFind, w),
+        KeyBinding::new("f3", FindNext, w),
+        KeyBinding::new("shift-f3", FindPrev, w),
+        KeyBinding::new("shift-enter", FindPrev, f),
         KeyBinding::new("enter", Confirm, d),
         KeyBinding::new("escape", Cancel, d),
     ]

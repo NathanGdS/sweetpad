@@ -375,7 +375,7 @@ impl Editor {
             let layout = self.shaped_line(line, window);
             let line_range = self.buffer.line_range(line);
             let line_origin = point(origin.x, origin.y + y);
-            for range in &highlights {
+            for range in highlights_on_line(&highlights, &line_range) {
                 self.push_range_quads(
                     &mut frame.quads,
                     &layout,
@@ -511,4 +511,18 @@ fn shape(
         .ok()
         .and_then(|lines| lines.into_iter().next())
         .unwrap_or_default()
+}
+
+/// The highlights that touch `line` (`highlights` sorted and non-overlapping), found by
+/// binary search so a note with many matches stays fast to paint.
+pub(super) fn highlights_on_line<'a>(
+    highlights: &'a [Range<usize>],
+    line: &Range<usize>,
+) -> &'a [Range<usize>] {
+    let first = highlights.partition_point(|r| r.end <= line.start);
+    let len = highlights[first..]
+        .iter()
+        .take_while(|r| r.start <= line.end)
+        .count();
+    &highlights[first..first + len]
 }

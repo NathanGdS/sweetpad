@@ -691,3 +691,20 @@ fn large_paste_is_one_undo(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-z");
     assert_eq!(text(&view, cx), "");
 }
+
+#[test]
+fn highlights_on_line_picks_only_touching_ranges() {
+    use super::element::highlights_on_line;
+    let h = [0..3, 5..8, 10..12, 20..25, 30..31];
+    // Line 4..12 holds 5..8 and 10..12.
+    assert_eq!(highlights_on_line(&h, &(4..12)), &[5..8, 10..12]);
+    // A range ending where the line starts doesn't touch it.
+    assert_eq!(
+        highlights_on_line(&h, &(12..19)),
+        &[] as &[std::ops::Range<usize>]
+    );
+    // A range starting at the line end (the newline) does.
+    assert_eq!(highlights_on_line(&h, &(13..20)), &h[3..4]);
+    assert_eq!(highlights_on_line(&h, &(0..40)).len(), 5);
+    assert!(highlights_on_line(&[], &(0..10)).is_empty());
+}
