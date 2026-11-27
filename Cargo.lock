@@ -4725,10 +4725,12 @@ version = "0.0.0"
 dependencies = [
  "dirs",
  "log",
+ "proptest",
  "serde",
  "serde_json",
  "tempfile",
  "ulid",
+ "unicode-segmentation",
 ]
 
 [[package]]
