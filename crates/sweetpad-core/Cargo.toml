@@ -10,6 +10,8 @@ log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ulid = "1"
+unicode-segmentation = "1"
 
 [dev-dependencies]
+proptest = "1"
 tempfile.workspace = true
