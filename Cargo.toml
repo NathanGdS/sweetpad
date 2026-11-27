@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+edition = "2024"
+version = "0.0.0"
+license = "MIT"
+
+[workspace.dependencies]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "96362135eb98a011ac17b56a5c90cf77f9f597f1" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "96362135eb98a011ac17b56a5c90cf77f9f597f1" }
+sweetpad-core = { path = "crates/sweetpad-core" }
+anyhow = "1"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+# Mirrors the patch in Zed's own workspace (waker identity fix in async-task).
+[patch.crates-io]
+async-task = { git = "https://github.com/smol-rs/async-task", rev = "41fd3359c75e221bd8b187a8ee361aa309c1714c" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Argon2 is unusably slow unoptimized; keep it fast in debug and test builds.
+[profile.dev.package.argon2]
+opt-level = 3
