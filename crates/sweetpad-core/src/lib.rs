@@ -4,4 +4,5 @@ pub mod fsio;
 pub mod ids;
 pub mod index;
 pub mod note;
+pub mod store;
 pub mod writer;

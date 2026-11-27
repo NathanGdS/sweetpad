@@ -4723,6 +4723,7 @@ dependencies = [
 name = "sweetpad-core"
 version = "0.0.0"
 dependencies = [
+ "dirs",
  "log",
  "serde",
  "serde_json",

@@ -1,0 +1,370 @@
+//! Where SweetPad keeps its files, and the reads that happen outside the disk writer.
+//!
+//! Layout under the data root (`%APPDATA%\SweetPad`):
+//! `settings.json`, `session.json`, `index.json`, `notes/<id>.txt|.spad`,
+//! `trash/<id>.<deleted_at_ms>.<ext>`, `plugins/`, `logs/`.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+pub use crate::index::{Index, NoteId, NoteMeta};
+use crate::note::title_from_content;
+
+/// Trashed notes are deleted for good after 30 days.
+pub const TRASH_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+const PLAIN_EXT: &str = "txt";
+const SEALED_EXT: &str = "spad";
+
+#[derive(Clone, Debug)]
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    pub fn new(root: PathBuf) -> Store {
+        Store { root }
+    }
+
+    /// `%APPDATA%\SweetPad` (the roaming data dir on other platforms).
+    pub fn default_root() -> PathBuf {
+        dirs::data_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("SweetPad")
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn notes_dir(&self) -> PathBuf {
+        self.root.join("notes")
+    }
+
+    pub fn trash_dir(&self) -> PathBuf {
+        self.root.join("trash")
+    }
+
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.root.join("plugins")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+
+    pub fn settings_path(&self) -> PathBuf {
+        self.root.join("settings.json")
+    }
+
+    pub fn session_path(&self) -> PathBuf {
+        self.root.join("session.json")
+    }
+
+    pub fn index_path(&self) -> PathBuf {
+        self.root.join("index.json")
+    }
+
+    pub fn plain_path(&self, id: &NoteId) -> PathBuf {
+        self.notes_dir().join(format!("{id}.{PLAIN_EXT}"))
+    }
+
+    pub fn sealed_path(&self, id: &NoteId) -> PathBuf {
+        self.notes_dir().join(format!("{id}.{SEALED_EXT}"))
+    }
+
+    /// Loads `index.json`, rebuilding it from `notes/` when it is missing or unreadable,
+    /// then repairs notes left half-protected by a crash (see `reconcile`).
+    pub fn load_index(&self) -> Index {
+        let path = self.index_path();
+        let mut index = if path.exists() {
+            let index: Index = crate::fsio::read_json_or_default(&path);
+            if path.exists() {
+                index
+            } else {
+                // The file was corrupt and has been moved aside.
+                self.rebuild_index()
+            }
+        } else {
+            self.rebuild_index()
+        };
+        self.reconcile(&mut index);
+        index
+    }
+
+    /// Builds an index by scanning `notes/`. Files whose name is not a note id are skipped.
+    pub fn rebuild_index(&self) -> Index {
+        let mut index = Index::default();
+        let Ok(entries) = fs::read_dir(self.notes_dir()) else {
+            return index;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let (Some(stem), Some(ext)) = (
+                path.file_stem().and_then(|s| s.to_str()),
+                path.extension().and_then(|s| s.to_str()),
+            ) else {
+                continue;
+            };
+            let Some(id) = NoteId::parse(stem) else {
+                continue;
+            };
+            let metadata = entry.metadata().ok();
+            let updated = metadata
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .map(system_time_ms)
+                .unwrap_or(0);
+            let created = metadata
+                .as_ref()
+                .and_then(|m| m.created().ok())
+                .map(system_time_ms)
+                .unwrap_or(updated);
+            let mut meta = match ext {
+                PLAIN_EXT => {
+                    let content = fs::read_to_string(&path).unwrap_or_default();
+                    NoteMeta::new(id, updated, Some(title_from_content(&content)))
+                }
+                SEALED_EXT => {
+                    let mut meta = NoteMeta::new(id, updated, None);
+                    meta.protected = true;
+                    meta
+                }
+                _ => continue,
+            };
+            meta.created = created.min(updated);
+            match index.get(&meta.id) {
+                // A .spad wins over a stray .txt of the same note.
+                Some(existing) if existing.protected => {}
+                _ => index.upsert(meta),
+            }
+        }
+        index
+    }
+
+    /// A note with both a `.spad` and a `.txt` was being protected when the app stopped:
+    /// the encrypted copy is complete (it is written first), so the plain one is wiped.
+    fn reconcile(&self, index: &mut Index) {
+        for meta in &mut index.notes {
+            let plain = self.plain_path(&meta.id);
+            if self.sealed_path(&meta.id).exists() {
+                if plain.exists()
+                    && let Err(e) = wipe(&plain)
+                {
+                    log::warn!("can't remove stray plain copy {}: {e}", plain.display());
+                }
+                meta.protected = true;
+                meta.title = None;
+            }
+        }
+    }
+
+    pub fn read_plain(&self, id: &NoteId) -> io::Result<String> {
+        let bytes = fs::read(self.plain_path(id))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    pub fn read_sealed(&self, id: &NoteId) -> io::Result<Vec<u8>> {
+        fs::read(self.sealed_path(id))
+    }
+
+    /// Where a note file goes when deleted: `trash/<id>.<now_ms>.<ext>`, so the deletion
+    /// time survives copies and renames.
+    pub fn trash_path(&self, id: &NoteId, ext: &str, now_ms: i64) -> PathBuf {
+        self.trash_dir().join(format!("{id}.{now_ms}.{ext}"))
+    }
+
+    /// Permanently deletes trashed files older than [`TRASH_RETENTION_MS`]. Names that
+    /// don't parse and deletion times in the future are left alone.
+    pub fn purge_trash(&self, now_ms: i64) -> io::Result<usize> {
+        let entries = match fs::read_dir(self.trash_dir()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        let mut purged = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(deleted_at) = name.to_str().and_then(trash_deleted_at) else {
+                continue;
+            };
+            if deleted_at <= now_ms && now_ms - deleted_at > TRASH_RETENTION_MS {
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => purged += 1,
+                    Err(e) => log::warn!("can't purge {}: {e}", entry.path().display()),
+                }
+            }
+        }
+        Ok(purged)
+    }
+}
+
+/// `<id>.<deleted_at_ms>.<ext>` → `deleted_at_ms`.
+fn trash_deleted_at(name: &str) -> Option<i64> {
+    let mut parts = name.split('.');
+    let id = parts.next()?;
+    let deleted_at = parts.next()?.parse().ok()?;
+    let _ext = parts.next()?;
+    (parts.next().is_none() && NoteId::parse(id).is_some()).then_some(deleted_at)
+}
+
+fn system_time_ms(time: std::time::SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn wipe(path: &Path) -> io::Result<()> {
+    let len = fs::metadata(path)?.len() as usize;
+    fs::write(path, vec![0u8; len])?;
+    fs::remove_file(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAA";
+    const B: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAB";
+    const C: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAC";
+
+    fn id(s: &str) -> NoteId {
+        NoteId::parse(s).unwrap()
+    }
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        std::fs::create_dir_all(store.notes_dir()).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn paths_are_under_root() {
+        let store = Store::new(PathBuf::from("root"));
+        assert_eq!(
+            store.plain_path(&id(A)),
+            Path::new("root/notes").join(format!("{A}.txt"))
+        );
+        assert_eq!(
+            store.sealed_path(&id(A)),
+            Path::new("root/notes").join(format!("{A}.spad"))
+        );
+        assert_eq!(store.index_path(), Path::new("root/index.json"));
+        assert_eq!(store.settings_path(), Path::new("root/settings.json"));
+        assert_eq!(store.session_path(), Path::new("root/session.json"));
+        assert_eq!(store.plugins_dir(), Path::new("root/plugins"));
+        assert_eq!(store.logs_dir(), Path::new("root/logs"));
+        assert_eq!(store.trash_dir(), Path::new("root/trash"));
+    }
+
+    #[test]
+    fn default_root_ends_with_sweetpad() {
+        assert!(Store::default_root().ends_with("SweetPad"));
+    }
+
+    #[test]
+    fn rebuild_index_from_notes_dir() {
+        let (_dir, store) = store();
+        std::fs::write(store.plain_path(&id(A)), "Shopping\neggs").unwrap();
+        std::fs::write(store.plain_path(&id(B)), "").unwrap();
+        std::fs::write(store.sealed_path(&id(C)), b"SPAD....").unwrap();
+        std::fs::write(store.notes_dir().join("junk.txt"), "x").unwrap();
+        let index = store.rebuild_index();
+        assert_eq!(index.notes.len(), 3);
+        let a = index.get(&id(A)).unwrap();
+        assert_eq!(a.title.as_deref(), Some("Shopping"));
+        assert!(!a.protected);
+        assert!(a.updated > 0);
+        let c = index.get(&id(C)).unwrap();
+        assert!(c.protected);
+        assert_eq!(c.title, None);
+    }
+
+    #[test]
+    fn load_index_rebuilds_when_missing() {
+        let (_dir, store) = store();
+        std::fs::write(store.plain_path(&id(A)), "hello").unwrap();
+        let index = store.load_index();
+        assert_eq!(index.get(&id(A)).unwrap().title.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn load_index_rebuilds_when_corrupt() {
+        let (_dir, store) = store();
+        std::fs::write(store.plain_path(&id(A)), "hello").unwrap();
+        std::fs::write(store.index_path(), "{not json").unwrap();
+        assert_eq!(store.load_index().notes.len(), 1);
+    }
+
+    #[test]
+    fn load_index_reads_existing_file() {
+        let (_dir, store) = store();
+        let mut index = Index::default();
+        index.upsert(NoteMeta::new(id(A), 42, Some("kept".into())));
+        crate::fsio::write_json(&store.index_path(), &index).unwrap();
+        assert_eq!(store.load_index(), index);
+    }
+
+    #[test]
+    fn load_prefers_sealed_and_wipes_stray_plain() {
+        let (_dir, store) = store();
+        // A crash between writing the .spad and wiping the .txt while protecting a note.
+        std::fs::write(store.plain_path(&id(A)), "secret").unwrap();
+        std::fs::write(store.sealed_path(&id(A)), b"SPAD....").unwrap();
+        let mut index = Index::default();
+        index.upsert(NoteMeta::new(id(A), 1, Some("secret".into())));
+        crate::fsio::write_json(&store.index_path(), &index).unwrap();
+
+        let loaded = store.load_index();
+        assert!(!store.plain_path(&id(A)).exists());
+        let meta = loaded.get(&id(A)).unwrap();
+        assert!(meta.protected);
+        assert_eq!(meta.title, None);
+    }
+
+    #[test]
+    fn read_plain_and_sealed() {
+        let (_dir, store) = store();
+        std::fs::write(store.plain_path(&id(A)), "text").unwrap();
+        std::fs::write(store.sealed_path(&id(B)), b"bytes").unwrap();
+        assert_eq!(store.read_plain(&id(A)).unwrap(), "text");
+        assert_eq!(store.read_sealed(&id(B)).unwrap(), b"bytes");
+    }
+
+    #[test]
+    fn trash_path_encodes_deletion_time() {
+        let store = Store::new(PathBuf::from("root"));
+        let p = store.trash_path(&id(A), "txt", 1_700_000_000_000);
+        assert_eq!(
+            p,
+            Path::new("root/trash").join(format!("{A}.1700000000000.txt"))
+        );
+    }
+
+    #[test]
+    fn purge_trash_deletes_only_expired() {
+        let (_dir, store) = store();
+        let day = 24 * 60 * 60 * 1000;
+        let now = 100 * day;
+        std::fs::create_dir_all(store.trash_dir()).unwrap();
+        let expired = store.trash_path(&id(A), "txt", now - 31 * day);
+        let recent = store.trash_path(&id(B), "spad", now - 29 * day);
+        let future = store.trash_path(&id(C), "txt", now + day);
+        let garbage = store.trash_dir().join("garbage.txt");
+        for p in [&expired, &recent, &future, &garbage] {
+            std::fs::write(p, "x").unwrap();
+        }
+        assert_eq!(store.purge_trash(now).unwrap(), 1);
+        assert!(!expired.exists());
+        assert!(recent.exists() && future.exists() && garbage.exists());
+    }
+
+    #[test]
+    fn purge_trash_without_folder_is_zero() {
+        let (_dir, store) = store();
+        assert_eq!(store.purge_trash(0).unwrap(), 0);
+    }
+}
