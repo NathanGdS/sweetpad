@@ -10,8 +10,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError,
-    INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    GetLastError, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{PIPE_ACCESS_INBOUND, ReadFile};
 use windows_sys::Win32::System::Pipes::{
@@ -95,20 +95,40 @@ impl SingleInstance {
     }
 
     /// Serves activation requests on a background thread for the rest of the process.
+    /// The pipe exists when this returns, so a launch right after can reach it.
     pub fn listen(self, on_activate: impl Fn() + Send + 'static) {
+        let name = wide(&self.pipe_name);
+        let mut pipe = match create_pipe(&name) {
+            Ok(pipe) => Some(pipe),
+            Err(e) => {
+                log::warn!("can't create the instance pipe: {e}");
+                None
+            }
+        };
         let spawned = std::thread::Builder::new()
             .name("sweetpad-instance".into())
             .spawn(move || {
                 let _lock = self.mutex;
-                let name = wide(&self.pipe_name);
                 loop {
-                    match serve_one(&name) {
+                    let current = match pipe.take() {
+                        Some(p) => p,
+                        None => match create_pipe(&name) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                log::warn!("can't create the instance pipe: {e}");
+                                std::thread::sleep(Duration::from_millis(500));
+                                continue;
+                            }
+                        },
+                    };
+                    match serve_one(&current, || {
+                        // Open the next instance before this one closes, so there is no
+                        // moment without a pipe to connect to.
+                        pipe = create_pipe(&name).ok();
+                    }) {
                         Ok(true) => on_activate(),
                         Ok(false) => {}
-                        Err(e) => {
-                            log::warn!("instance pipe failed: {e}");
-                            std::thread::sleep(Duration::from_millis(500));
-                        }
+                        Err(e) => log::warn!("instance pipe failed: {e}"),
                     }
                 }
             });
@@ -118,8 +138,36 @@ impl SingleInstance {
     }
 }
 
-/// Waits for one client and reads its request. Returns whether it asked to activate.
-fn serve_one(name: &[u16]) -> io::Result<bool> {
+/// Waits for one client on `pipe` and reads its request; `connected` runs as soon as a
+/// client is attached. Returns whether it asked to activate.
+fn serve_one(pipe: &Handle, connected: impl FnOnce()) -> io::Result<bool> {
+    // SAFETY: `pipe` is a valid pipe handle; synchronous connect.
+    let ok = unsafe { ConnectNamedPipe(pipe.0, std::ptr::null_mut()) } != 0
+        // A client that already wrote and hung up leaves its bytes readable.
+        || matches!(unsafe { GetLastError() }, ERROR_PIPE_CONNECTED | ERROR_NO_DATA);
+    if !ok {
+        return Err(io::Error::last_os_error());
+    }
+    connected();
+    let mut buf = [0u8; 64];
+    let mut read = 0u32;
+    // SAFETY: `buf` outlives the synchronous read; `read` receives the byte count.
+    let ok = unsafe {
+        ReadFile(
+            pipe.0,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut read,
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    // SAFETY: valid connected pipe.
+    unsafe { DisconnectNamedPipe(pipe.0) };
+    Ok(ok && buf[..read as usize].starts_with(ACTIVATE.trim_ascii_end()))
+}
+
+/// A new listening instance of the activation pipe.
+fn create_pipe(name: &[u16]) -> io::Result<Handle> {
     // SAFETY: valid name; inbound byte pipe that refuses remote clients.
     let pipe = Handle(unsafe {
         CreateNamedPipeW(
@@ -136,27 +184,7 @@ fn serve_one(name: &[u16]) -> io::Result<bool> {
     if pipe.0 == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: `pipe` is a valid pipe handle; synchronous connect.
-    let connected = unsafe { ConnectNamedPipe(pipe.0, std::ptr::null_mut()) } != 0
-        || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
-    if !connected {
-        return Err(io::Error::last_os_error());
-    }
-    let mut buf = [0u8; 64];
-    let mut read = 0u32;
-    // SAFETY: `buf` outlives the synchronous read; `read` receives the byte count.
-    let ok = unsafe {
-        ReadFile(
-            pipe.0,
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-            &mut read,
-            std::ptr::null_mut(),
-        )
-    } != 0;
-    // SAFETY: valid connected pipe.
-    unsafe { DisconnectNamedPipe(pipe.0) };
-    Ok(ok && buf[..read as usize].starts_with(ACTIVATE.trim_ascii_end()))
+    Ok(pipe)
 }
 
 /// Asks the running instance to come to the front. Fails if none is listening.
@@ -264,6 +292,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(activated.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn request_sent_before_the_server_connects_is_read() {
+        // The client may connect, write and hang up before the server thread gets to
+        // ConnectNamedPipe; the request must still count.
+        let dir = tempfile::tempdir().unwrap();
+        let name = wide(&pipe_name(dir.path()));
+        let pipe = create_pipe(&name).unwrap();
+        signal_first(dir.path()).unwrap();
+        assert!(serve_one(&pipe, || {}).unwrap());
     }
 
     #[test]
