@@ -45,3 +45,17 @@ actions!(
         Cancel,
     ]
 );
+
+actions!(
+    workspace,
+    [
+        NewNote,
+        CloseTab,
+        NextTab,
+        PrevTab,
+        ToggleSidebar,
+        QuickSwitch,
+        ToggleMenu,
+        DeleteNote,
+    ]
+);

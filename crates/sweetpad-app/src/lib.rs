@@ -5,6 +5,7 @@ pub mod app_state;
 pub mod document;
 pub mod editor;
 pub mod keymap;
+pub mod notes;
 #[cfg(test)]
 pub mod test_support;
 pub mod theme;

@@ -1,7 +1,7 @@
 //! Top bar: sidebar toggle, one tab per open note, new-note and menu buttons.
 
 use gpui::{
-    Context, ElementId, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Context, ElementId, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
@@ -65,6 +65,10 @@ pub fn render(tabs: Vec<TabInfo>, active: usize, cx: &mut Context<Workspace>) ->
             .when(is_active, |d| d.border_t_2().border_color(hsla(c.accent)))
             .cursor_pointer()
             .on_click(cx.listener(move |ws, _, window, cx| ws.activate_tab(ix, window, cx)))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |ws, _, window, cx| ws.close_tab(ix, window, cx)),
+            )
             .child(
                 div()
                     .min_w_0()
@@ -76,6 +80,19 @@ pub fn render(tabs: Vec<TabInfo>, active: usize, cx: &mut Context<Workspace>) ->
             .when(tab.dirty, |d| {
                 d.child(div().flex_none().text_color(hsla(c.accent)).child("●"))
             })
+            .child(
+                div()
+                    .id(ElementId::NamedInteger("close-tab".into(), ix as u64))
+                    .flex_none()
+                    .px(px(2.))
+                    .text_color(hsla(c.muted))
+                    .hover(|s| s.text_color(hsla(c.foreground)))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        cx.stop_propagation();
+                        ws.close_tab(ix, window, cx)
+                    }))
+                    .child("×"),
+            )
     });
 
     div()
@@ -96,7 +113,10 @@ pub fn render(tabs: Vec<TabInfo>, active: usize, cx: &mut Context<Workspace>) ->
                 .overflow_x_scroll()
                 .children(tab_elements),
         )
-        .child(icon_button("new-note", "+", cx))
+        .child(
+            icon_button("new-note", "+", cx)
+                .on_click(cx.listener(|ws, _, window, cx| ws.new_note(window, cx))),
+        )
         .child(div().flex_1())
         .child(icon_button("menu", "⋯", cx))
 }

@@ -6,9 +6,12 @@ use crate::actions::*;
 
 /// Key context of the editor element.
 pub const EDITOR_CONTEXT: &str = "Editor";
+/// Key context of the main window.
+pub const WORKSPACE_CONTEXT: &str = "Workspace";
 
 pub fn bindings() -> Vec<KeyBinding> {
     let e = Some(EDITOR_CONTEXT);
+    let w = Some(WORKSPACE_CONTEXT);
     vec![
         KeyBinding::new("left", MoveLeft, e),
         KeyBinding::new("right", MoveRight, e),
@@ -53,5 +56,12 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-y", Redo, e),
         KeyBinding::new("ctrl-shift-z", Redo, e),
         KeyBinding::new("escape", Cancel, e),
+        KeyBinding::new("ctrl-n", NewNote, w),
+        KeyBinding::new("ctrl-t", NewNote, w),
+        KeyBinding::new("ctrl-w", CloseTab, w),
+        KeyBinding::new("ctrl-tab", NextTab, w),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, w),
+        KeyBinding::new("ctrl-b", ToggleSidebar, w),
+        KeyBinding::new("ctrl-p", QuickSwitch, w),
     ]
 }

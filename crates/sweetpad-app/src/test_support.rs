@@ -58,3 +58,12 @@ pub fn flush(cx: &mut TestAppContext) {
         "disk writes timed out"
     );
 }
+
+/// Waits for queued disk writes (from inside an `update`).
+pub fn flush_app(cx: &gpui::App) {
+    let writer = crate::app_state::app_state(cx).writer.clone();
+    assert!(
+        writer.flush(Duration::from_secs(5)),
+        "disk writes timed out"
+    );
+}

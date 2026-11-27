@@ -265,7 +265,10 @@ mod tests {
         // Trashing a note that was never saved has nothing to move.
         let dir = tempfile::tempdir().unwrap();
         let w = DiskWriter::spawn_with_retry(0, Duration::from_millis(1));
-        w.rename(dir.path().join("nope.txt"), dir.path().join("trash/nope.txt"));
+        w.rename(
+            dir.path().join("nope.txt"),
+            dir.path().join("trash/nope.txt"),
+        );
         assert!(w.flush(T));
         assert!(w.failures().is_empty(), "{:?}", w.failures());
     }
