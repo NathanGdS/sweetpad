@@ -1,0 +1,22 @@
+[package]
+name = "sweetpad-app"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+name = "sweetpad_app"
+
+[[bin]]
+name = "sweetpad"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+log.workspace = true
+sweetpad-core.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
