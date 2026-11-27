@@ -16,7 +16,10 @@ anyhow.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 log.workspace = true
+serde_json.workspace = true
 sweetpad-core.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+sweetpad-core = { workspace = true, features = ["test-kdf"] }
+tempfile.workspace = true

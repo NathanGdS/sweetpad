@@ -1,12 +1,21 @@
 //! SweetPad desktop app.
 
 pub mod actions;
+pub mod app_state;
+pub mod document;
 pub mod editor;
 pub mod keymap;
+#[cfg(test)]
+pub mod test_support;
+pub mod theme;
+pub mod views;
 
 use std::path::PathBuf;
 
-use gpui::{App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, size};
+use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+
+use crate::app_state::AppState;
+use crate::views::workspace::Workspace;
 
 /// App version, stamped from the release tag by `build.rs` ("0.0.0" for local builds).
 pub const VERSION: &str = env!("SWEETPAD_VERSION");
@@ -40,23 +49,18 @@ impl Options {
     }
 }
 
-/// Placeholder root view until the workspace exists.
-pub struct HelloView;
-
-impl Render for HelloView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child("SweetPad")
-    }
-}
-
 /// Starts the app and blocks until it quits.
-pub fn run(_options: Options) {
-    gpui_platform::application().run(|cx: &mut App| {
+pub fn run(options: Options) {
+    gpui_platform::application().run(move |cx: &mut App| {
+        let root = options
+            .data_dir
+            .clone()
+            .unwrap_or_else(sweetpad_core::store::Store::default_root);
+        let state = AppState::new(root);
+        theme::init(Vec::new(), state.settings.theme.as_deref(), cx);
+        cx.set_global(state);
+        cx.bind_keys(keymap::bindings());
+
         let bounds = Bounds::centered(None, size(px(900.), px(600.)), cx);
         cx.open_window(
             WindowOptions {
@@ -67,7 +71,7 @@ pub fn run(_options: Options) {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| HelloView),
+            |window, cx| cx.new(|cx| Workspace::new(window, cx)),
         )
         .expect("failed to open the main window");
         cx.activate(true);
@@ -111,7 +115,8 @@ mod tests {
 
     #[gpui::test]
     fn opens_root_window(cx: &mut gpui::TestAppContext) {
-        let window = cx.add_window(|_, _| HelloView);
+        let _dir = test_support::init(cx);
+        let window = cx.add_window(Workspace::new);
         window.update(cx, |_, _, _| {}).unwrap();
     }
 }
