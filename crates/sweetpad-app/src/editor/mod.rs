@@ -165,6 +165,11 @@ impl Editor {
         cx.notify();
     }
 
+    /// Ranges drawn with the find-match color (sorted, non-overlapping).
+    pub fn highlights(&self) -> &[Range<usize>] {
+        &self.highlights
+    }
+
     pub fn scroll_offset(&self) -> Point<Pixels> {
         self.scroll
     }
