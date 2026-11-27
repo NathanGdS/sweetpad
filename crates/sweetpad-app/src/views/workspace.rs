@@ -1,12 +1,13 @@
 //! The main window: tab bar, recents sidebar, the active note's editor, status bar.
 
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
     Window, div, prelude::FluentBuilder, px,
 };
 use sweetpad_core::ids::NoteId;
 use sweetpad_core::session::{Session, TabState, WindowState};
+use sweetpad_core::settings::{DEFAULT_FONT_SIZE, Settings};
 
 use super::dialog::{ConfirmDialog, DialogEvent};
 use super::find_bar::{FindBar, FindBarEvent, FindNext, FindPrev, OpenFind};
@@ -15,6 +16,7 @@ use super::quick_switcher::{QuickSwitcher, QuickSwitcherEvent};
 use super::{UI_FONT, UI_TEXT_SIZE, editor_style, sidebar, status_bar, tab_bar};
 use crate::actions::{
     CloseTab, DeleteNote, NewNote, NextTab, PrevTab, QuickSwitch, ToggleMenu, ToggleSidebar,
+    ToggleWordWrap, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::app_state::{AppState, app_state};
 use crate::document::{Document, DocumentEvent};
@@ -22,6 +24,9 @@ use crate::notes::Notes;
 use crate::theme::{ActiveTheme, hsla};
 
 pub use crate::keymap::WORKSPACE_CONTEXT;
+
+/// Font size change per zoom step, in pixels.
+const ZOOM_STEP: f32 = 1.0;
 
 pub struct Workspace {
     focus_handle: FocusHandle,
@@ -375,6 +380,36 @@ impl Workspace {
         self.toggle_sidebar(cx);
     }
 
+    /// Changes the editor settings, saves them and restyles every open editor.
+    fn update_editor_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
+        let state = cx.global_mut::<AppState>();
+        f(&mut state.settings);
+        state.settings = state.settings.clone().clamped();
+        state.save_settings();
+        let style = editor_style(cx);
+        for doc in &self.tabs {
+            let editor = doc.read(cx).editor.clone();
+            editor.update(cx, |editor, cx| editor.set_style(style.clone(), cx));
+        }
+        cx.notify();
+    }
+
+    fn on_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        self.update_editor_settings(cx, |s| s.font_size += ZOOM_STEP);
+    }
+
+    fn on_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.update_editor_settings(cx, |s| s.font_size -= ZOOM_STEP);
+    }
+
+    fn on_zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
+        self.update_editor_settings(cx, |s| s.font_size = DEFAULT_FONT_SIZE);
+    }
+
+    fn on_toggle_word_wrap(&mut self, _: &ToggleWordWrap, _: &mut Window, cx: &mut Context<Self>) {
+        self.update_editor_settings(cx, |s| s.word_wrap = !s.word_wrap);
+    }
+
     /// Opens the quick switcher, or closes it if it is open.
     pub fn toggle_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.quick_switcher.is_some() {
@@ -404,7 +439,12 @@ impl Workspace {
         }
     }
 
-    fn menu_items(&self) -> Vec<MenuItem> {
+    fn menu_items(&self, cx: &App) -> Vec<MenuItem> {
+        let wrap_label = if app_state(cx).settings.word_wrap {
+            "Turn off word wrap"
+        } else {
+            "Turn on word wrap"
+        };
         let no_note = self.active_document().is_none().then_some("No note open");
         vec![
             MenuItem {
@@ -412,6 +452,13 @@ impl Workspace {
                 label: "New note".into(),
                 shortcut: Some("Ctrl+N"),
                 action: Box::new(NewNote),
+                disabled: None,
+            },
+            MenuItem {
+                id: "word-wrap",
+                label: wrap_label.into(),
+                shortcut: Some("Alt+Z"),
+                action: Box::new(ToggleWordWrap),
                 disabled: None,
             },
             MenuItem {
@@ -430,7 +477,7 @@ impl Workspace {
             self.close_menu(window, cx);
             return;
         }
-        let items = self.menu_items();
+        let items = self.menu_items(cx);
         let menu = cx.new(|cx| Menu::new(items, window, cx));
         let sub = cx.subscribe_in(&menu, window, |ws, _, event, window, cx| match event {
             MenuEvent::Picked(action) => {
@@ -836,6 +883,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
             .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_zoom_reset))
+            .on_action(cx.listener(Self::on_toggle_word_wrap))
             .on_action(cx.listener(Self::on_quick_switch))
             .on_action(cx.listener(Self::on_toggle_menu))
             .on_action(cx.listener(Self::on_delete_note))
@@ -1493,5 +1544,90 @@ mod tests {
             cx.simulate_keystrokes("ctrl-w");
         }
         assert_eq!(ws.read_with(cx, |ws, _| ws.doc_subscriptions.len()), base);
+    }
+
+    fn editor_styles(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<(f32, bool)> {
+        ws.read_with(cx, |ws, cx| {
+            ws.tabs
+                .iter()
+                .map(|d| {
+                    let style = d.read(cx).editor.read(cx).style();
+                    (style.font_size.as_f32(), style.wrap)
+                })
+                .collect()
+        })
+    }
+
+    fn saved_settings(cx: &mut VisualTestContext) -> sweetpad_core::settings::Settings {
+        let path = cx.update(|_, cx| {
+            test_support::flush_app(cx);
+            app_state(cx).store.settings_path()
+        });
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[gpui::test]
+    fn zoom_in_out_reset_clamped(cx: &mut TestAppContext) {
+        use sweetpad_core::settings::{DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_keystrokes("ctrl-n");
+        let size = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            let styles = editor_styles(ws, cx);
+            assert!(styles.windows(2).all(|w| w[0] == w[1]), "all tabs agree");
+            styles[0].0
+        };
+        assert_eq!(size(&ws, cx), DEFAULT_FONT_SIZE);
+        cx.simulate_keystrokes("ctrl-=");
+        assert_eq!(size(&ws, cx), DEFAULT_FONT_SIZE + 1.);
+        cx.simulate_keystrokes("ctrl-+");
+        assert_eq!(size(&ws, cx), DEFAULT_FONT_SIZE + 2.);
+        cx.simulate_keystrokes("ctrl--");
+        assert_eq!(size(&ws, cx), DEFAULT_FONT_SIZE + 1.);
+        // A tab opened now gets the zoomed size too.
+        cx.simulate_keystrokes("ctrl-n");
+        assert_eq!(size(&ws, cx), DEFAULT_FONT_SIZE + 1.);
+        assert_eq!(saved_settings(cx).font_size, DEFAULT_FONT_SIZE + 1.);
+        for _ in 0..60 {
+            cx.simulate_keystrokes("ctrl-=");
+        }
+        assert_eq!(size(&ws, cx), MAX_FONT_SIZE);
+        for _ in 0..60 {
+            cx.simulate_keystrokes("ctrl--");
+        }
+        assert_eq!(size(&ws, cx), MIN_FONT_SIZE);
+        cx.simulate_keystrokes("ctrl-0");
+        assert_eq!(size(&ws, cx), DEFAULT_FONT_SIZE);
+        assert_eq!(saved_settings(cx).font_size, DEFAULT_FONT_SIZE);
+    }
+
+    #[gpui::test]
+    fn toggle_wrap_applies_to_all_tabs_and_persists(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_keystrokes("ctrl-n");
+        assert!(
+            editor_styles(&ws, cx).iter().all(|s| s.1),
+            "wrap is on by default"
+        );
+        cx.simulate_keystrokes("alt-z");
+        assert!(editor_styles(&ws, cx).iter().all(|s| !s.1));
+        assert!(!saved_settings(cx).word_wrap);
+        cx.simulate_keystrokes("ctrl-n");
+        assert!(
+            editor_styles(&ws, cx).iter().all(|s| !s.1),
+            "new tabs follow"
+        );
+        // The menu entry toggles it back.
+        cx.simulate_keystrokes("ctrl-n");
+        ws.update_in(cx, |ws, window, cx| ws.toggle_menu(window, cx));
+        cx.run_until_parked();
+        let item = cx
+            .debug_bounds("menu-item-word-wrap")
+            .expect("menu has word wrap");
+        cx.simulate_click(item.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(editor_styles(&ws, cx).iter().all(|s| s.1));
+        assert!(saved_settings(cx).word_wrap);
     }
 }
