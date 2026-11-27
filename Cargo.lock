@@ -4726,6 +4726,7 @@ dependencies = [
  "dirs",
  "log",
  "proptest",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",

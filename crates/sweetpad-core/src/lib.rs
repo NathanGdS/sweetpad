@@ -7,6 +7,7 @@ pub mod history;
 pub mod ids;
 pub mod index;
 pub mod note;
+pub mod plugins;
 pub mod selection;
 pub mod session;
 pub mod settings;
