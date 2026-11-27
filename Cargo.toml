@@ -25,7 +25,3 @@ async-task = { git = "https://github.com/smol-rs/async-task", rev = "41fd3359c75
 lto = "thin"
 codegen-units = 1
 strip = true
-
-# Argon2 is unusably slow unoptimized; keep it fast in debug and test builds.
-[profile.dev.package.argon2]
-opt-level = 3
