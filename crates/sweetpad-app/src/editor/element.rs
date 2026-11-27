@@ -5,9 +5,10 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, GlobalElementId,
-    Hsla, InspectorElementId, LayoutId, PaintQuad, Pixels, Point, SharedString, Style, TextAlign,
-    TextRun, UnderlineStyle, Window, WrappedLine, fill, font, point, px, relative, size,
+    App, Bounds, ContentMask, DispatchPhase, Element, ElementId, ElementInputHandler, Entity,
+    GlobalElementId, Hsla, InspectorElementId, LayoutId, MouseMoveEvent, PaintQuad, Pixels, Point,
+    SharedString, Style, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine, fill, font,
+    point, px, relative, size,
 };
 
 use super::layout::{LayoutKey, row_range, row_starts, x_in_row};
@@ -92,6 +93,13 @@ impl Element for EditorElement {
             ElementInputHandler::new(bounds, self.editor.clone()),
             cx,
         );
+        // Window-wide so a drag keeps selecting after the pointer leaves the editor.
+        let editor = self.editor.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble {
+                editor.update(cx, |editor, cx| editor.on_mouse_move(event, window, cx));
+            }
+        });
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for quad in frame.quads.drain(..) {
                 window.paint_quad(quad);

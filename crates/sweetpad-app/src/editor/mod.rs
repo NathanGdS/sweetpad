@@ -9,9 +9,10 @@ mod element;
 mod layout;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    Hsla, Pixels, Point, ScrollEvent, SharedString, UTF16Selection, Window, div, point, prelude::*,
-    px, rgba,
+    App, Bounds, ClipboardItem, Context, CursorStyle, EntityInputHandler, EventEmitter,
+    FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, ScrollEvent, SharedString, UTF16Selection, Window, div, point, prelude::*, px,
+    rgba,
 };
 use sweetpad_core::buffer::Buffer;
 use sweetpad_core::history::{EditKind, History};
@@ -90,6 +91,8 @@ pub struct Editor {
     autoscroll_pending: bool,
     /// Ranges drawn with the find-match color.
     highlights: Vec<Range<usize>>,
+    /// The left button is down inside the editor (drag extends the selection).
+    selecting: bool,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -117,6 +120,7 @@ impl Editor {
             last_bounds: None,
             autoscroll_pending: false,
             highlights: Vec::new(),
+            selecting: false,
         }
     }
 
@@ -344,6 +348,74 @@ impl Editor {
             -(rows as isize)
         };
         self.vertical(signed, extend, window, cx);
+    }
+
+    /// Buffer offset under a window position.
+    fn offset_at(&mut self, position: Point<Pixels>, window: &Window) -> usize {
+        let Some(bounds) = self.last_bounds else {
+            return self.selection.head;
+        };
+        self.sync_layouts(window);
+        let local = position - bounds.origin + self.scroll;
+        self.offset_for_position(local, window)
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        let offset = self.offset_at(event.position, window);
+        self.goal_x = None;
+        self.autoscroll_pending = true;
+        let selection = match event.click_count {
+            1 if event.modifiers.shift => Selection {
+                anchor: self.selection.anchor,
+                head: offset,
+            },
+            1 => Selection::caret(offset),
+            2 => {
+                let word = self.buffer.word_range_at(offset);
+                Selection {
+                    anchor: word.start,
+                    head: word.end,
+                }
+            }
+            _ => {
+                let line = self.buffer.offset_to_point(offset).line;
+                let range = self.buffer.line_range(line);
+                Selection {
+                    anchor: range.start,
+                    head: (range.end + 1).min(self.buffer.len()),
+                }
+            }
+        };
+        self.selecting = event.click_count == 1;
+        self.select_from_action(selection, window, cx);
+    }
+
+    pub(super) fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let head = self.offset_at(event.position, window);
+        self.autoscroll_pending = true;
+        let selection = Selection {
+            anchor: self.selection.anchor,
+            head,
+        };
+        self.select_from_action(selection, window, cx);
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.selecting = false;
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -756,6 +828,10 @@ impl Render for Editor {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(EditorElement::new(cx.entity()))
     }

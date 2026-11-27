@@ -443,3 +443,160 @@ fn page_down_moves_a_screen(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("pageup");
     assert_eq!(caret(&view, cx), 0);
 }
+
+// ---- mouse (Task 19) ---------------------------------------------------------------
+
+/// Window position of the middle of char `col` on visual row `row`.
+fn char_pos(
+    view: &Entity<Editor>,
+    cx: &mut VisualTestContext,
+    row: usize,
+    col: f32,
+) -> Point<Pixels> {
+    let (bounds, lh) = view.read_with(cx, |e, _| (e.last_bounds().unwrap(), e.line_height()));
+    // The test text system draws every ASCII char 0.6 em wide.
+    let em = px(DEFAULT_TEST_EM);
+    point(
+        bounds.left() + em * col,
+        bounds.top() + lh * row as f32 + lh / 2.,
+    )
+}
+
+const DEFAULT_TEST_EM: f32 = sweetpad_core::settings::DEFAULT_FONT_SIZE * 0.6;
+
+fn mouse_down(cx: &mut VisualTestContext, position: Point<Pixels>, clicks: usize, shift: bool) {
+    cx.simulate_event(gpui::MouseDownEvent {
+        position,
+        button: gpui::MouseButton::Left,
+        modifiers: gpui::Modifiers {
+            shift,
+            ..Default::default()
+        },
+        click_count: clicks,
+        first_mouse: false,
+    });
+}
+
+fn mouse_up(cx: &mut VisualTestContext, position: Point<Pixels>) {
+    cx.simulate_event(gpui::MouseUpEvent {
+        position,
+        button: gpui::MouseButton::Left,
+        modifiers: Default::default(),
+        click_count: 1,
+    });
+}
+
+#[gpui::test]
+fn click_places_caret(cx: &mut TestAppContext) {
+    let (view, cx) = hosted(cx, "hello world\nsecond", 400., 300.);
+    let p = char_pos(&view, cx, 0, 3.);
+    mouse_down(cx, p, 1, false);
+    mouse_up(cx, p);
+    assert_eq!(
+        view.read_with(cx, |e, _| e.selection()),
+        Selection::caret(3)
+    );
+    let p = char_pos(&view, cx, 1, 2.);
+    mouse_down(cx, p, 1, false);
+    mouse_up(cx, p);
+    assert_eq!(
+        view.read_with(cx, |e, _| e.selection()),
+        Selection::caret(14)
+    );
+    // Past the end of a line lands at its end.
+    let p = char_pos(&view, cx, 0, 30.);
+    mouse_down(cx, p, 1, false);
+    mouse_up(cx, p);
+    assert_eq!(
+        view.read_with(cx, |e, _| e.selection()),
+        Selection::caret(11)
+    );
+}
+
+#[gpui::test]
+fn click_focuses_editor(cx: &mut TestAppContext) {
+    let (view, cx) = hosted(cx, "abc", 400., 300.);
+    cx.update(|window, cx| window.blur(cx));
+    let p = char_pos(&view, cx, 0, 1.);
+    mouse_down(cx, p, 1, false);
+    mouse_up(cx, p);
+    let focused = cx.update(|window, cx| view.read(cx).focus_handle.is_focused(window));
+    assert!(focused);
+}
+
+#[gpui::test]
+fn drag_selects(cx: &mut TestAppContext) {
+    let (view, cx) = hosted(cx, "hello world", 400., 300.);
+    let from = char_pos(&view, cx, 0, 1.);
+    let to = char_pos(&view, cx, 0, 5.);
+    mouse_down(cx, from, 1, false);
+    cx.simulate_mouse_move(to, gpui::MouseButton::Left, Default::default());
+    mouse_up(cx, to);
+    assert_eq!(
+        view.read_with(cx, |e, _| e.selection()),
+        Selection { anchor: 1, head: 5 }
+    );
+    // Moving afterwards without the button does not change the selection.
+    let away = char_pos(&view, cx, 0, 8.);
+    cx.simulate_mouse_move(away, None, Default::default());
+    assert_eq!(view.read_with(cx, |e, _| e.selection().head), 5);
+}
+
+#[gpui::test]
+fn shift_click_extends(cx: &mut TestAppContext) {
+    let (view, cx) = hosted(cx, "hello world", 400., 300.);
+    let a = char_pos(&view, cx, 0, 2.);
+    mouse_down(cx, a, 1, false);
+    mouse_up(cx, a);
+    let b = char_pos(&view, cx, 0, 7.);
+    mouse_down(cx, b, 1, true);
+    mouse_up(cx, b);
+    assert_eq!(
+        view.read_with(cx, |e, _| e.selection()),
+        Selection { anchor: 2, head: 7 }
+    );
+}
+
+#[gpui::test]
+fn double_click_selects_word(cx: &mut TestAppContext) {
+    let (view, cx) = hosted(cx, "hello world", 400., 300.);
+    let p = char_pos(&view, cx, 0, 8.);
+    mouse_down(cx, p, 1, false);
+    mouse_up(cx, p);
+    mouse_down(cx, p, 2, false);
+    mouse_up(cx, p);
+    assert_eq!(view.read_with(cx, |e, _| e.selection().range()), 6..11);
+}
+
+#[gpui::test]
+fn triple_click_selects_line(cx: &mut TestAppContext) {
+    let (view, cx) = hosted(cx, "one two\nthree", 400., 300.);
+    let p = char_pos(&view, cx, 0, 1.);
+    mouse_down(cx, p, 3, false);
+    mouse_up(cx, p);
+    assert_eq!(
+        view.read_with(cx, |e, _| e.selection().range()),
+        0..8,
+        "includes the newline"
+    );
+    let p = char_pos(&view, cx, 1, 1.);
+    mouse_down(cx, p, 3, false);
+    mouse_up(cx, p);
+    assert_eq!(view.read_with(cx, |e, _| e.selection().range()), 8..13);
+}
+
+#[gpui::test]
+fn drag_below_view_selects_and_scrolls(cx: &mut TestAppContext) {
+    let text: Vec<String> = (0..100).map(|i| format!("line {i}")).collect();
+    let (view, cx) = hosted(cx, &text.join("\n"), 400., 200.);
+    let bounds = view.read_with(cx, |e, _| e.last_bounds().unwrap());
+    let from = char_pos(&view, cx, 0, 0.);
+    mouse_down(cx, from, 1, false);
+    let below = point(bounds.left() + px(10.), bounds.bottom() + px(40.));
+    cx.simulate_mouse_move(below, gpui::MouseButton::Left, Default::default());
+    mouse_up(cx, below);
+    let (sel, scroll) = view.read_with(cx, |e, _| (e.selection(), e.scroll_offset()));
+    assert_eq!(sel.anchor, 0);
+    assert!(sel.head > 0);
+    assert!(scroll.y > px(0.), "follows the drag");
+}
