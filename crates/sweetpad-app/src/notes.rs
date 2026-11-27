@@ -1,0 +1,173 @@
+//! Every note's metadata (the index) as an entity. Each change is queued to `index.json`
+//! through the disk writer.
+
+use gpui::{App, Context, EventEmitter};
+use sweetpad_core::ids::NoteId;
+use sweetpad_core::index::{Index, NoteMeta};
+
+use crate::app_state::app_state;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotesEvent {
+    IndexChanged,
+}
+
+pub struct Notes {
+    index: Index,
+}
+
+impl EventEmitter<NotesEvent> for Notes {}
+
+impl Notes {
+    /// Reads `index.json` (rebuilt from `notes/` when missing or corrupt).
+    pub fn load(cx: &App) -> Notes {
+        Notes {
+            index: app_state(cx).store.load_index(),
+        }
+    }
+
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+
+    pub fn get(&self, id: &NoteId) -> Option<&NoteMeta> {
+        self.index.get(id)
+    }
+
+    /// Newest first.
+    pub fn recents(&self) -> Vec<NoteMeta> {
+        self.index.recents().into_iter().cloned().collect()
+    }
+
+    /// A new, empty note.
+    pub fn create(&mut self, cx: &mut Context<Self>) -> NoteId {
+        let id = NoteId::generate();
+        let now = app_state(cx).now();
+        self.index.upsert(NoteMeta::new(id.clone(), now, None));
+        self.changed(cx);
+        id
+    }
+
+    /// The note was edited: bump `updated` and refresh the title (never stored for
+    /// protected notes).
+    pub fn touch(&mut self, id: &NoteId, title: Option<String>, cx: &mut Context<Self>) {
+        let now = app_state(cx).now();
+        if let Some(meta) = self.index.get_mut(id) {
+            meta.updated = now;
+            if !meta.protected {
+                meta.title = title;
+            }
+            self.changed(cx);
+        }
+    }
+
+    /// Applies `f` to a note's metadata and saves the index.
+    pub fn update_meta(
+        &mut self,
+        id: &NoteId,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut NoteMeta),
+    ) {
+        if let Some(meta) = self.index.get_mut(id) {
+            f(meta);
+            self.changed(cx);
+        }
+    }
+
+    /// Forgets a note that was never typed in (its file, if any, is removed).
+    pub fn discard(&mut self, id: &NoteId, cx: &mut Context<Self>) {
+        if self.index.remove(id).is_some() {
+            let state = app_state(cx);
+            state.writer.remove(state.store.plain_path(id));
+            self.changed(cx);
+        }
+    }
+
+    /// Moves the note's file to `trash/` (purged after 30 days) and drops it from the index.
+    pub fn delete(&mut self, id: &NoteId, cx: &mut Context<Self>) {
+        let Some(meta) = self.index.remove(id) else {
+            return;
+        };
+        let state = app_state(cx);
+        let now = state.now();
+        let (from, ext) = if meta.protected {
+            (state.store.sealed_path(id), "spad")
+        } else {
+            (state.store.plain_path(id), "txt")
+        };
+        state
+            .writer
+            .rename(from, state.store.trash_path(id, ext, now));
+        self.changed(cx);
+    }
+
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        let state = app_state(cx);
+        match serde_json::to_vec_pretty(&self.index) {
+            Ok(bytes) => state.writer.write(state.store.index_path(), bytes),
+            Err(e) => log::error!("can't serialize the index: {e}"),
+        }
+        cx.emit(NotesEvent::IndexChanged);
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support;
+    use gpui::{AppContext, TestAppContext};
+
+    #[gpui::test]
+    fn create_touch_and_persist(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let notes = cx.update(|cx| cx.new(|cx| Notes::load(cx)));
+        let id = notes.update(cx, |n, cx| n.create(cx));
+        test_support::advance_clock(1000);
+        notes.update(cx, |n, cx| n.touch(&id, Some("Hello".into()), cx));
+        test_support::flush(cx);
+        let on_disk = sweetpad_core::store::Store::new(dir.path().to_path_buf()).load_index();
+        let meta = on_disk.get(&id).expect("saved");
+        assert_eq!(meta.title.as_deref(), Some("Hello"));
+        assert!(meta.updated > meta.created);
+    }
+
+    #[gpui::test]
+    fn touch_never_stores_title_of_protected_note(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let notes = cx.update(|cx| cx.new(|cx| Notes::load(cx)));
+        let id = notes.update(cx, |n, cx| n.create(cx));
+        notes.update(cx, |n, cx| {
+            n.update_meta(&id, cx, |m| {
+                m.protected = true;
+                m.title = None;
+            });
+            n.touch(&id, Some("secret".into()), cx);
+            assert_eq!(n.get(&id).unwrap().title, None);
+        });
+    }
+
+    #[gpui::test]
+    fn delete_trashes_and_discard_forgets(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let notes = cx.update(|cx| cx.new(|cx| Notes::load(cx)));
+        let kept = notes.update(cx, |n, cx| n.create(cx));
+        let gone = notes.update(cx, |n, cx| n.create(cx));
+        let store = sweetpad_core::store::Store::new(dir.path().to_path_buf());
+        std::fs::create_dir_all(store.notes_dir()).unwrap();
+        std::fs::write(store.plain_path(&kept), "text").unwrap();
+        notes.update(cx, |n, cx| {
+            n.delete(&kept, cx);
+            n.discard(&gone, cx);
+            assert!(n.recents().is_empty());
+        });
+        test_support::flush(cx);
+        assert!(!store.plain_path(&kept).exists());
+        let trashed: Vec<_> = std::fs::read_dir(store.trash_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(trashed.len(), 1);
+        assert!(trashed[0].starts_with(kept.as_str()) && trashed[0].ends_with(".txt"));
+    }
+}

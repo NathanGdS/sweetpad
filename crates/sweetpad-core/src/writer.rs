@@ -43,6 +43,10 @@ impl Op {
             Op::Remove(path) => ignore_missing(fs::remove_file(path)),
             Op::WipeAndRemove(path) => ignore_missing(wipe_and_remove(path)),
             Op::Rename(from, to) => {
+                if !from.exists() {
+                    // Nothing to move (a note deleted before its first save).
+                    return Ok(());
+                }
                 if let Some(parent) = to.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -254,6 +258,19 @@ mod tests {
         assert!(w.flush(T));
         assert_eq!(std::fs::read(&b).unwrap(), b"v1");
         assert_eq!(std::fs::read(&a).unwrap(), b"v2");
+    }
+
+    #[test]
+    fn rename_of_missing_file_is_not_a_failure() {
+        // Trashing a note that was never saved has nothing to move.
+        let dir = tempfile::tempdir().unwrap();
+        let w = DiskWriter::spawn_with_retry(0, Duration::from_millis(1));
+        w.rename(
+            dir.path().join("nope.txt"),
+            dir.path().join("trash/nope.txt"),
+        );
+        assert!(w.flush(T));
+        assert!(w.failures().is_empty(), "{:?}", w.failures());
     }
 
     #[test]

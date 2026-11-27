@@ -4905,10 +4905,13 @@ name = "sweetpad-app"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "gpui",
  "gpui_platform",
  "log",
+ "serde_json",
  "sweetpad-core",
+ "tempfile",
 ]
 
 [[package]]

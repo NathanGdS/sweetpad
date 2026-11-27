@@ -1,0 +1,1106 @@
+//! The main window: tab bar, recents sidebar, the active note's editor, status bar.
+
+use gpui::{
+    AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, prelude::FluentBuilder, px,
+};
+use sweetpad_core::ids::NoteId;
+
+use super::dialog::{ConfirmDialog, DialogEvent};
+use super::menu::{Menu, MenuEvent, MenuItem};
+use super::quick_switcher::{QuickSwitcher, QuickSwitcherEvent};
+use super::{UI_FONT, UI_TEXT_SIZE, editor_style, sidebar, status_bar, tab_bar};
+use crate::actions::{
+    CloseTab, DeleteNote, NewNote, NextTab, PrevTab, QuickSwitch, ToggleMenu, ToggleSidebar,
+};
+use crate::app_state::{AppState, app_state};
+use crate::document::{Document, DocumentEvent};
+use crate::notes::Notes;
+use crate::theme::{ActiveTheme, hsla};
+
+pub use crate::keymap::WORKSPACE_CONTEXT;
+
+pub struct Workspace {
+    focus_handle: FocusHandle,
+    pub(crate) notes: Entity<Notes>,
+    pub(crate) tabs: Vec<Entity<Document>>,
+    pub(crate) active: usize,
+    pub(crate) sidebar_open: bool,
+    /// Snapshot of `Notes::recents()` for the sidebar rows, refreshed each render.
+    pub(crate) recents: Vec<sweetpad_core::index::NoteMeta>,
+    pub(crate) quick_switcher: Option<(Entity<QuickSwitcher>, Subscription)>,
+    pub(crate) menu: Option<(Entity<Menu>, Subscription)>,
+    pub(crate) dialog: Option<(Entity<ConfirmDialog>, Subscription)>,
+    window_title: String,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Workspace {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Workspace {
+        let theme_changed = cx
+            .observe_global_in::<crate::theme::CurrentTheme>(window, |ws, _, cx| {
+                ws.apply_editor_style(cx)
+            });
+        let notes = cx.new(|cx| Notes::load(cx));
+        let notes_changed = cx.observe(&notes, |_, _, cx| cx.notify());
+        let mut ws = Workspace {
+            focus_handle: cx.focus_handle(),
+            notes,
+            tabs: Vec::new(),
+            active: 0,
+            sidebar_open: app_state(cx).settings.sidebar_open,
+            recents: Vec::new(),
+            quick_switcher: None,
+            menu: None,
+            dialog: None,
+            window_title: String::new(),
+            _subscriptions: vec![theme_changed, notes_changed],
+        };
+        ws.new_note(window, cx);
+        ws
+    }
+
+    /// Creates an empty note in a tab right after the active one and focuses it.
+    pub fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.notes.update(cx, |notes, cx| notes.create(cx));
+        let doc = self.new_document(id, "", cx);
+        self.insert_tab(doc, window, cx);
+    }
+
+    fn insert_tab(&mut self, doc: Entity<Document>, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = if self.tabs.is_empty() {
+            0
+        } else {
+            self.active + 1
+        };
+        self.tabs.insert(ix, doc);
+        self.active = ix;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Focuses the note's tab, or opens it from disk in a new tab.
+    pub fn open_note(&mut self, id: &NoteId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tab_index(id, cx) {
+            self.activate_tab(ix, window, cx);
+            return;
+        }
+        if self.notes.read(cx).get(id).is_none() {
+            return;
+        }
+        let text = match app_state(cx).store.read_plain(id) {
+            Ok(text) => text,
+            // Created but never saved: it is empty.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                log::warn!("can't open note {}: {e}", id.as_str());
+                return;
+            }
+        };
+        let doc = self.new_document(id.clone(), &text, cx);
+        self.insert_tab(doc, window, cx);
+    }
+
+    fn tab_index(&self, id: &NoteId, cx: &gpui::App) -> Option<usize> {
+        self.tabs.iter().position(|doc| doc.read(cx).note == *id)
+    }
+
+    /// Closes a tab. A note that is empty and was never typed in is forgotten.
+    pub fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.remove_tab(ix, window, cx) else {
+            return;
+        };
+        let (id, untouched) = {
+            let doc = doc.read(cx);
+            let empty = doc.editor.read(cx).text().is_empty();
+            (doc.note.clone(), empty && !doc.ever_edited)
+        };
+        if untouched {
+            self.notes.update(cx, |notes, cx| notes.discard(&id, cx));
+        }
+    }
+
+    /// Closes the note's tab (if open) and moves the note to the trash.
+    pub fn delete_note(&mut self, id: &NoteId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tab_index(id, cx) {
+            self.remove_tab(ix, window, cx);
+        }
+        self.notes.update(cx, |notes, cx| notes.delete(id, cx));
+    }
+
+    fn remove_tab(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<Document>> {
+        if ix >= self.tabs.len() {
+            return None;
+        }
+        let doc = self.tabs.remove(ix);
+        if self.active > ix || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        self.focus_active(window, cx);
+        cx.notify();
+        Some(doc)
+    }
+
+    fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.tabs.len();
+        if n == 0 {
+            return;
+        }
+        let ix = if forward {
+            (self.active + 1) % n
+        } else {
+            (self.active + n - 1) % n
+        };
+        self.activate_tab(ix, window, cx);
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        let state = cx.global_mut::<AppState>();
+        state.settings.sidebar_open = self.sidebar_open;
+        state.save_settings();
+        cx.notify();
+    }
+
+    fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_sidebar(cx);
+    }
+
+    /// Opens the quick switcher, or closes it if it is open.
+    pub fn toggle_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_switcher.is_some() {
+            self.close_quick_switcher(window, cx);
+            return;
+        }
+        let notes = self.notes.read(cx).recents();
+        let switcher = cx.new(|cx| QuickSwitcher::new(notes, window, cx));
+        let sub = cx.subscribe_in(&switcher, window, |ws, _, event, window, cx| match event {
+            QuickSwitcherEvent::Open(id) => {
+                let id = id.clone();
+                ws.quick_switcher = None;
+                ws.open_note(&id, window, cx);
+                ws.focus_active(window, cx);
+                cx.notify();
+            }
+            QuickSwitcherEvent::Dismissed => ws.close_quick_switcher(window, cx),
+        });
+        self.quick_switcher = Some((switcher, sub));
+        cx.notify();
+    }
+
+    fn close_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_switcher.take().is_some() {
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn menu_items(&self) -> Vec<MenuItem> {
+        let no_note = self.active_document().is_none().then_some("No note open");
+        vec![
+            MenuItem {
+                id: "new-note",
+                label: "New note".into(),
+                shortcut: Some("Ctrl+N"),
+                action: Box::new(NewNote),
+                disabled: None,
+            },
+            MenuItem {
+                id: "delete-note",
+                label: "Delete note".into(),
+                shortcut: None,
+                action: Box::new(DeleteNote),
+                disabled: no_note,
+            },
+        ]
+    }
+
+    /// Opens the `⋯` menu, or closes it if it is open.
+    pub fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some() {
+            self.close_menu(window, cx);
+            return;
+        }
+        let items = self.menu_items();
+        let menu = cx.new(|cx| Menu::new(items, window, cx));
+        let sub = cx.subscribe_in(&menu, window, |ws, _, event, window, cx| match event {
+            MenuEvent::Picked(action) => {
+                let action = action.boxed_clone();
+                ws.close_menu(window, cx);
+                window.dispatch_action(action, cx);
+            }
+            MenuEvent::Dismissed => ws.close_menu(window, cx),
+        });
+        self.menu = Some((menu, sub));
+        cx.notify();
+    }
+
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Asks, then moves the active note to the trash.
+    pub fn confirm_delete_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_document() else {
+            return;
+        };
+        let (id, title) = {
+            let doc = doc.read(cx);
+            (doc.note.clone(), doc.title(cx))
+        };
+        let message = format!(
+            "\u{201c}{title}\u{201d} moves to the trash and is deleted for good after 30 days."
+        );
+        let dialog =
+            cx.new(|cx| ConfirmDialog::new("Delete note?", message, "Delete", true, window, cx));
+        let sub = cx.subscribe_in(&dialog, window, move |ws, _, event, window, cx| {
+            ws.dialog = None;
+            match event {
+                DialogEvent::Confirmed => ws.delete_note(&id, window, cx),
+                DialogEvent::Cancelled => ws.focus_active(window, cx),
+            }
+            cx.notify();
+        });
+        self.dialog = Some((dialog, sub));
+        cx.notify();
+    }
+
+    fn on_toggle_menu(&mut self, _: &ToggleMenu, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_menu(window, cx);
+    }
+
+    fn on_delete_note(&mut self, _: &DeleteNote, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_delete_active(window, cx);
+    }
+
+    fn on_quick_switch(&mut self, _: &QuickSwitch, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_quick_switcher(window, cx);
+    }
+
+    fn on_new_note(&mut self, _: &NewNote, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_note(window, cx);
+    }
+
+    fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_tab(self.active, window, cx);
+    }
+
+    fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_tab(true, window, cx);
+    }
+
+    fn on_prev_tab(&mut self, _: &PrevTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_tab(false, window, cx);
+    }
+
+    pub(crate) fn new_document(
+        &mut self,
+        note: NoteId,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Entity<Document> {
+        let style = editor_style(cx);
+        let doc = cx.new(|cx| Document::new(note, text, cx));
+        doc.read(cx)
+            .editor
+            .clone()
+            .update(cx, |editor, cx| editor.set_style(style, cx));
+        let observe = cx.observe(&doc, |_, _, cx| cx.notify());
+        let edited = cx.subscribe(&doc, |ws, doc, event, cx| match event {
+            DocumentEvent::Edited => {
+                let (id, title) = {
+                    let doc = doc.read(cx);
+                    (doc.note.clone(), doc.title(cx).to_string())
+                };
+                ws.notes
+                    .update(cx, |notes, cx| notes.touch(&id, Some(title), cx));
+            }
+        });
+        self._subscriptions.extend([observe, edited]);
+        doc
+    }
+
+    pub fn active_document(&self) -> Option<&Entity<Document>> {
+        self.tabs.get(self.active)
+    }
+
+    pub fn activate_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix < self.tabs.len() {
+            self.active = ix;
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_document() {
+            Some(doc) => {
+                let handle = doc.read(cx).editor.focus_handle(cx);
+                window.focus(&handle, cx);
+            }
+            None => window.focus(&self.focus_handle, cx),
+        }
+    }
+
+    fn apply_editor_style(&mut self, cx: &mut Context<Self>) {
+        let style = editor_style(cx);
+        for doc in &self.tabs {
+            let editor = doc.read(cx).editor.clone();
+            editor.update(cx, |editor, cx| editor.set_style(style.clone(), cx));
+        }
+        cx.notify();
+    }
+
+    /// `Ln 2, Col 5 · 120 chars` for the active note.
+    pub fn status_text(&self, cx: &gpui::App) -> String {
+        let Some(doc) = self.active_document() else {
+            return String::new();
+        };
+        let doc = doc.read(cx);
+        let editor = doc.editor.read(cx);
+        let text = editor.text();
+        let head = editor.selection().head;
+        let line_start = text[..head].rfind('\n').map_or(0, |i| i + 1);
+        let line = text[..line_start].matches('\n').count();
+        let col = text[line_start..head].chars().count();
+        status_bar::position_text(line, col, doc.char_count())
+    }
+
+    fn title_for_window(&self, cx: &gpui::App) -> String {
+        match self.active_document() {
+            Some(doc) => format!("{} — SweetPad", doc.read(cx).title(cx)),
+            None => "SweetPad".to_string(),
+        }
+    }
+
+    fn render_editor_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = cx.theme().colors.clone();
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(hsla(c.background))
+            .map(|d| match self.active_document() {
+                Some(doc) => d
+                    .pl(px(16.))
+                    .pr(px(8.))
+                    .py(px(10.))
+                    .child(doc.read(cx).editor.clone()),
+                None => d
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .text_color(hsla(c.muted))
+                    .child("No open notes")
+                    .child(
+                        div()
+                            .id("empty-new-note")
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(hsla(c.border))
+                            .text_color(hsla(c.foreground))
+                            .hover(|s| s.bg(hsla(c.tab_inactive_background)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|ws, _, window, cx| ws.new_note(window, cx)))
+                            .child("New note"),
+                    ),
+            })
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = self.title_for_window(cx);
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
+        if self.sidebar_open {
+            self.recents = self.notes.read(cx).recents();
+        }
+        let recents = self.recents.len();
+        let c = cx.theme().colors.clone();
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|doc| tab_bar::TabInfo {
+                title: doc.read(cx).title(cx),
+                protected: false,
+                dirty: false,
+            })
+            .collect();
+        let status = status_bar::StatusBar {
+            position: SharedString::from(self.status_text(cx)),
+            path: None,
+            notice: None,
+        };
+        div()
+            .key_context(WORKSPACE_CONTEXT)
+            .relative()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_new_note))
+            .on_action(cx.listener(Self::on_close_tab))
+            .on_action(cx.listener(Self::on_next_tab))
+            .on_action(cx.listener(Self::on_prev_tab))
+            .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_quick_switch))
+            .on_action(cx.listener(Self::on_toggle_menu))
+            .on_action(cx.listener(Self::on_delete_note))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(hsla(c.background))
+            .text_color(hsla(c.foreground))
+            .font_family(UI_FONT)
+            .text_size(UI_TEXT_SIZE)
+            .child(tab_bar::render(tabs, self.active, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .when(self.sidebar_open, |d| d.child(sidebar::render(recents, cx)))
+                    .child(self.render_editor_area(cx)),
+            )
+            .child(status_bar::render(status, cx))
+            .when_some(
+                self.quick_switcher.as_ref().map(|(s, _)| s.clone()),
+                |d, switcher| {
+                    d.child(
+                        div()
+                            .id("switcher-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .justify_center()
+                            .items_start()
+                            .pt(px(64.))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|ws, _, window, cx| {
+                                    ws.close_quick_switcher(window, cx)
+                                }),
+                            )
+                            .child(switcher),
+                    )
+                },
+            )
+            .when_some(self.menu.as_ref().map(|(m, _)| m.clone()), |d, menu| {
+                d.child(
+                    div()
+                        .id("menu-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|ws, _, window, cx| ws.close_menu(window, cx)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(tab_bar::TAB_BAR_HEIGHT))
+                                .right(px(4.))
+                                .child(menu),
+                        ),
+                )
+            })
+            .when_some(self.dialog.as_ref().map(|(d, _)| d.clone()), |d, dialog| {
+                d.child(
+                    div()
+                        .id("dialog-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui::black().opacity(0.25))
+                        // Swallow clicks: the dialog must be answered.
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(dialog),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    fn workspace(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
+        let (ws, cx) = cx.add_window_view(Workspace::new);
+        cx.run_until_parked();
+        (ws, cx)
+    }
+
+    #[gpui::test]
+    fn workspace_renders_with_builtin_theme(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        assert_eq!(cx.update(|_, cx| cx.theme().id.clone()), "white");
+        assert_eq!(ws.read_with(cx, |ws, _| ws.tabs.len()), 1);
+    }
+
+    #[gpui::test]
+    fn status_bar_shows_line_and_column(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("ab");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("c");
+        let status = ws.read_with(cx, |ws, cx| ws.status_text(cx));
+        assert!(status.contains("Ln 2, Col 2"), "{status}");
+        assert!(status.contains("4 chars"), "{status}");
+    }
+
+    #[gpui::test]
+    fn window_title_follows_active_note(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("Groceries");
+        let title = ws.read_with(cx, |ws, cx| ws.title_for_window(cx));
+        assert_eq!(title, "Groceries — SweetPad");
+    }
+
+    #[gpui::test]
+    fn theme_change_restyles_editors(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.update(|_, cx| crate::theme::set_theme("dracula", cx));
+        cx.run_until_parked();
+        let text_color = ws.read_with(cx, |ws, cx| {
+            ws.tabs[0].read(cx).editor.read(cx).style().text
+        });
+        let dracula_fg = sweetpad_core::theme::builtin_themes()
+            .into_iter()
+            .find(|t| t.id == "dracula")
+            .unwrap()
+            .colors
+            .foreground;
+        assert_eq!(text_color, hsla(dracula_fg));
+    }
+
+    fn open_titles(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        ws.read_with(cx, |ws, cx| {
+            ws.tabs
+                .iter()
+                .map(|d| d.read(cx).title(cx).to_string())
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn new_note_opens_focused_tab(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("first");
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input("second");
+        assert_eq!(open_titles(&ws, cx), ["first", "second"]);
+        assert_eq!(ws.read_with(cx, |ws, _| ws.active), 1);
+        let indexed = ws.read_with(cx, |ws, cx| ws.notes.read(cx).recents().len());
+        assert_eq!(indexed, 2);
+    }
+
+    #[gpui::test]
+    fn new_note_is_inserted_after_active_tab(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input("c");
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.activate_tab(0, window, cx)));
+        cx.simulate_keystrokes("ctrl-t");
+        cx.simulate_input("b");
+        assert_eq!(open_titles(&ws, cx), ["a", "b", "c"]);
+    }
+
+    #[gpui::test]
+    fn close_untouched_note_discards_it(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("kept");
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_keystrokes("ctrl-w");
+        assert_eq!(open_titles(&ws, cx), ["kept"]);
+        let indexed = ws.read_with(cx, |ws, cx| ws.notes.read(cx).recents().len());
+        assert_eq!(indexed, 1, "the empty note is forgotten");
+    }
+
+    #[gpui::test]
+    fn close_edited_note_keeps_it(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("keep me");
+        cx.simulate_keystrokes("ctrl-w");
+        assert!(open_titles(&ws, cx).is_empty());
+        let recents = ws.read_with(cx, |ws, cx| ws.notes.read(cx).recents());
+        assert_eq!(recents.len(), 1);
+        assert_eq!(recents[0].title.as_deref(), Some("keep me"));
+    }
+
+    #[gpui::test]
+    fn closing_last_tab_shows_empty_state_and_ctrl_n_still_works(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_keystrokes("ctrl-w");
+        assert!(ws.read_with(cx, |ws, _| ws.active_document().is_none()));
+        assert_eq!(
+            ws.read_with(cx, |ws, cx| ws.title_for_window(cx)),
+            "SweetPad"
+        );
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input("again");
+        assert_eq!(open_titles(&ws, cx), ["again"]);
+    }
+
+    #[gpui::test]
+    fn ctrl_tab_cycles_and_wraps(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input("b");
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input("c");
+        let active = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            ws.read_with(cx, |ws, _| ws.active)
+        };
+        cx.simulate_keystrokes("ctrl-tab");
+        assert_eq!(active(&ws, cx), 0, "wraps to the first tab");
+        cx.simulate_keystrokes("ctrl-shift-tab");
+        assert_eq!(active(&ws, cx), 2, "wraps to the last tab");
+        cx.simulate_keystrokes("ctrl-shift-tab");
+        assert_eq!(active(&ws, cx), 1);
+        // Typing goes to the newly focused tab.
+        cx.simulate_input("!");
+        assert_eq!(open_titles(&ws, cx), ["a", "b!", "c"]);
+    }
+
+    #[gpui::test]
+    fn open_note_focuses_existing_tab_or_reads_file(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("open one");
+        let first = ws.read_with(cx, |ws, cx| ws.tabs[0].read(cx).note.clone());
+        // A note on disk that is not open.
+        let other = ws.update(cx, |ws, cx| ws.notes.update(cx, |n, cx| n.create(cx)));
+        let store = sweetpad_core::store::Store::new(dir.path().to_path_buf());
+        std::fs::create_dir_all(store.notes_dir()).unwrap();
+        std::fs::write(store.plain_path(&other), "from disk").unwrap();
+
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.open_note(&other, window, cx)));
+        assert_eq!(open_titles(&ws, cx), ["open one", "from disk"]);
+        assert_eq!(ws.read_with(cx, |ws, _| ws.active), 1);
+
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.open_note(&first, window, cx)));
+        assert_eq!(open_titles(&ws, cx).len(), 2, "no duplicate tab");
+        assert_eq!(ws.read_with(cx, |ws, _| ws.active), 0);
+    }
+
+    #[gpui::test]
+    fn editing_updates_index_title(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("Shopping list");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("milk");
+        let recents = ws.read_with(cx, |ws, cx| ws.notes.read(cx).recents());
+        assert_eq!(recents[0].title.as_deref(), Some("Shopping list"));
+    }
+
+    #[gpui::test]
+    fn delete_note_moves_file_to_trash(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("bye");
+        let id = ws.read_with(cx, |ws, cx| ws.tabs[0].read(cx).note.clone());
+        let store = sweetpad_core::store::Store::new(dir.path().to_path_buf());
+        std::fs::create_dir_all(store.notes_dir()).unwrap();
+        std::fs::write(store.plain_path(&id), "bye").unwrap();
+
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.delete_note(&id, window, cx)));
+        assert!(open_titles(&ws, cx).is_empty());
+        cx.update(|_, cx| test_support::flush_app(cx));
+        assert!(!store.plain_path(&id).exists());
+        let trashed = std::fs::read_dir(store.trash_dir()).unwrap().count();
+        assert_eq!(trashed, 1);
+    }
+
+    fn sidebar_titles(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        ws.read_with(cx, |ws, cx| {
+            ws.notes
+                .read(cx)
+                .recents()
+                .iter()
+                .map(sidebar::row_title)
+                .map(|t| t.to_string())
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn sidebar_lists_recents_newest_first(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("older");
+        test_support::advance_clock(1000);
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input("newer");
+        test_support::advance_clock(1000);
+        // A protected note never shows its title.
+        let locked = ws.update(cx, |ws, cx| {
+            ws.notes.update(cx, |n, cx| {
+                let id = n.create(cx);
+                n.update_meta(&id, cx, |m| m.protected = true);
+                id
+            })
+        });
+        let _ = locked;
+        assert_eq!(
+            sidebar_titles(&ws, cx),
+            ["Protected note", "newer", "older"]
+        );
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("recent-0").is_some(), "rows are rendered");
+        assert!(cx.debug_bounds("recent-2").is_some());
+    }
+
+    #[gpui::test]
+    fn clicking_recent_opens_tab(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("first");
+        test_support::advance_clock(1000);
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input("second");
+        // Stand-in for autosave (Task 27) writing the note before it is closed.
+        let id = ws.read_with(cx, |ws, cx| ws.tabs[1].read(cx).note.clone());
+        let store = sweetpad_core::store::Store::new(dir.path().to_path_buf());
+        std::fs::create_dir_all(store.notes_dir()).unwrap();
+        std::fs::write(store.plain_path(&id), "second").unwrap();
+        cx.simulate_keystrokes("ctrl-w");
+        assert_eq!(open_titles(&ws, cx), ["first"]);
+        // Recents: second (newest), first.
+        cx.run_until_parked();
+        let row = cx.debug_bounds("recent-0").expect("row rendered");
+        cx.simulate_click(row.center(), gpui::Modifiers::none());
+        assert_eq!(open_titles(&ws, cx), ["first", "second"]);
+        assert_eq!(ws.read_with(cx, |ws, _| ws.active), 1);
+        // Clicking an open note focuses its tab instead of opening it twice.
+        cx.run_until_parked();
+        let row = cx.debug_bounds("recent-1").expect("row rendered");
+        cx.simulate_click(row.center(), gpui::Modifiers::none());
+        assert_eq!(open_titles(&ws, cx).len(), 2);
+        assert_eq!(ws.read_with(cx, |ws, _| ws.active), 0);
+    }
+
+    #[gpui::test]
+    fn toggle_sidebar_hides_it(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        assert!(ws.read_with(cx, |ws, _| ws.sidebar_open));
+        assert!(cx.debug_bounds("recent-0").is_some());
+        cx.simulate_keystrokes("ctrl-b");
+        cx.run_until_parked();
+        assert!(!ws.read_with(cx, |ws, _| ws.sidebar_open));
+        assert!(cx.debug_bounds("recent-0").is_none());
+        let saved = cx.update(|_, cx| app_state(cx).settings.sidebar_open);
+        assert!(!saved, "the setting follows the toggle");
+        // Typing still goes to the editor.
+        cx.simulate_input("y");
+        assert_eq!(open_titles(&ws, cx), ["xy"]);
+        cx.simulate_keystrokes("ctrl-b");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("recent-0").is_some());
+    }
+
+    fn switcher_open(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        ws.read_with(cx, |ws, _| ws.quick_switcher.is_some())
+    }
+
+    /// Notes "alpha", "beta", "gamma" (newest last); only "gamma" stays open.
+    fn three_notes(dir: &std::path::Path, ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        let store = sweetpad_core::store::Store::new(dir.to_path_buf());
+        std::fs::create_dir_all(store.notes_dir()).unwrap();
+        for (i, title) in ["alpha", "beta", "gamma"].iter().enumerate() {
+            if i > 0 {
+                cx.simulate_keystrokes("ctrl-n");
+            }
+            cx.simulate_input(title);
+            let id = ws.read_with(cx, |ws, cx| {
+                ws.active_document().unwrap().read(cx).note.clone()
+            });
+            std::fs::write(store.plain_path(&id), title).unwrap();
+            test_support::advance_clock(1000);
+        }
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.close_tab(0, window, cx);
+                ws.close_tab(0, window, cx);
+            })
+        });
+        assert_eq!(open_titles(ws, cx), ["gamma"]);
+    }
+
+    #[gpui::test]
+    fn ctrl_p_opens_and_enter_opens_note(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        three_notes(dir.path(), &ws, cx);
+        cx.simulate_keystrokes("ctrl-p");
+        assert!(switcher_open(&ws, cx));
+        cx.simulate_input("ALP");
+        cx.simulate_keystrokes("enter");
+        assert!(!switcher_open(&ws, cx));
+        assert_eq!(open_titles(&ws, cx), ["gamma", "alpha"]);
+        // Focus is in the opened note, caret at the start.
+        cx.simulate_input("!");
+        assert_eq!(open_titles(&ws, cx), ["gamma", "!alpha"]);
+    }
+
+    #[gpui::test]
+    fn arrows_pick_a_match(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        three_notes(dir.path(), &ws, cx);
+        cx.simulate_keystrokes("ctrl-p");
+        // Order is most recent first: gamma, beta, alpha.
+        cx.simulate_keystrokes("down down down"); // stops at the last row
+        cx.simulate_keystrokes("up");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(open_titles(&ws, cx), ["gamma", "beta"]);
+    }
+
+    #[gpui::test]
+    fn clicking_a_match_opens_it(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        three_notes(dir.path(), &ws, cx);
+        cx.simulate_keystrokes("ctrl-p");
+        cx.run_until_parked();
+        let row = cx.debug_bounds("switcher-2").expect("row rendered");
+        cx.simulate_click(row.center(), gpui::Modifiers::none());
+        assert!(!switcher_open(&ws, cx));
+        assert_eq!(open_titles(&ws, cx), ["gamma", "alpha"]);
+    }
+
+    #[gpui::test]
+    fn escape_closes_switcher(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("note");
+        cx.simulate_keystrokes("ctrl-p");
+        cx.simulate_input("zz");
+        cx.simulate_keystrokes("escape");
+        assert!(!switcher_open(&ws, cx));
+        // Typing goes back to the note, not the switcher.
+        cx.simulate_input("s");
+        assert_eq!(open_titles(&ws, cx), ["notes"]);
+        // Enter with no match just closes it.
+        cx.simulate_keystrokes("ctrl-p");
+        cx.simulate_input("nothing matches");
+        cx.simulate_keystrokes("enter");
+        assert!(!switcher_open(&ws, cx));
+        assert_eq!(open_titles(&ws, cx), ["notes"]);
+    }
+
+    #[gpui::test]
+    fn clicking_outside_switcher_closes_it(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_keystrokes("ctrl-p");
+        cx.run_until_parked();
+        // Inside the panel: stays open.
+        let row = cx.debug_bounds("switcher-0").expect("row rendered");
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: row.center(),
+            button: gpui::MouseButton::Left,
+            modifiers: gpui::Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        assert!(switcher_open(&ws, cx));
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: gpui::point(gpui::px(5.), gpui::px(5.)),
+            button: gpui::MouseButton::Left,
+            modifiers: gpui::Modifiers::none(),
+            click_count: 1,
+        });
+        // Outside: closes.
+        cx.simulate_click(
+            gpui::point(gpui::px(5.), gpui::px(300.)),
+            gpui::Modifiers::none(),
+        );
+        assert!(!switcher_open(&ws, cx));
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        cx.run_until_parked();
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} not rendered"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn menu_open(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        ws.read_with(cx, |ws, _| ws.menu.is_some())
+    }
+
+    fn dialog_open(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        ws.read_with(cx, |ws, _| ws.dialog.is_some())
+    }
+
+    #[gpui::test]
+    fn menu_opens_and_dispatches_new_note(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("one");
+        click(cx, "menu-button");
+        assert!(menu_open(&ws, cx));
+        click(cx, "menu-item-new-note");
+        assert!(!menu_open(&ws, cx));
+        cx.simulate_input("two");
+        assert_eq!(open_titles(&ws, cx), ["one", "two"]);
+    }
+
+    #[gpui::test]
+    fn menu_keyboard_and_escape(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("one");
+        click(cx, "menu-button");
+        cx.simulate_keystrokes("escape");
+        assert!(!menu_open(&ws, cx));
+        cx.simulate_input("!");
+        assert_eq!(open_titles(&ws, cx), ["one!"], "focus returns to the note");
+        // First item is New note.
+        click(cx, "menu-button");
+        cx.simulate_keystrokes("enter");
+        assert!(!menu_open(&ws, cx));
+        assert_eq!(open_titles(&ws, cx).len(), 2);
+    }
+
+    #[gpui::test]
+    fn delete_asks_then_trashes(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("bye");
+        let id = ws.read_with(cx, |ws, cx| ws.tabs[0].read(cx).note.clone());
+        let store = sweetpad_core::store::Store::new(dir.path().to_path_buf());
+        std::fs::create_dir_all(store.notes_dir()).unwrap();
+        std::fs::write(store.plain_path(&id), "bye").unwrap();
+
+        click(cx, "menu-button");
+        click(cx, "menu-item-delete-note");
+        assert!(dialog_open(&ws, cx), "asks first");
+        assert_eq!(open_titles(&ws, cx), ["bye"], "nothing deleted yet");
+        cx.simulate_keystrokes("enter");
+        assert!(!dialog_open(&ws, cx));
+        assert!(open_titles(&ws, cx).is_empty());
+        cx.update(|_, cx| test_support::flush_app(cx));
+        assert!(!store.plain_path(&id).exists());
+        assert_eq!(std::fs::read_dir(store.trash_dir()).unwrap().count(), 1);
+    }
+
+    #[gpui::test]
+    fn delete_cancel_keeps_note(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("stay");
+        click(cx, "menu-button");
+        click(cx, "menu-item-delete-note");
+        cx.simulate_keystrokes("escape");
+        assert!(!dialog_open(&ws, cx));
+        assert_eq!(open_titles(&ws, cx), ["stay"]);
+        // The cancel button works too.
+        click(cx, "menu-button");
+        click(cx, "menu-item-delete-note");
+        click(cx, "dialog-cancel");
+        assert!(!dialog_open(&ws, cx));
+        cx.simulate_input("!");
+        assert_eq!(open_titles(&ws, cx), ["stay!"], "focus returns to the note");
+        assert_eq!(
+            ws.read_with(cx, |ws, cx| ws.notes.read(cx).recents().len()),
+            1
+        );
+    }
+
+    #[gpui::test]
+    fn delete_is_disabled_without_open_note(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_keystrokes("ctrl-w");
+        click(cx, "menu-button");
+        click(cx, "menu-item-delete-note");
+        assert!(!dialog_open(&ws, cx), "disabled rows do nothing");
+        assert!(menu_open(&ws, cx), "and keep the menu open");
+    }
+
+    #[gpui::test]
+    fn menu_arrows_move_between_items(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("x");
+        click(cx, "menu-button");
+        cx.simulate_keystrokes("down down"); // stops at the last item: Delete note
+        cx.simulate_keystrokes("enter");
+        assert!(dialog_open(&ws, cx));
+        cx.simulate_keystrokes("escape");
+        click(cx, "menu-button");
+        cx.simulate_keystrokes("down up enter"); // back to New note
+        assert!(!dialog_open(&ws, cx));
+        assert_eq!(open_titles(&ws, cx).len(), 2);
+    }
+
+    #[gpui::test]
+    fn list_rows_fill_their_panel(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (_ws, cx) = workspace(cx);
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        let row = cx.debug_bounds("recent-0").expect("sidebar row");
+        assert!(
+            row.size.width >= px(sidebar::SIDEBAR_WIDTH - 2.),
+            "sidebar row is {:?} wide",
+            row.size.width
+        );
+        cx.simulate_keystrokes("ctrl-p");
+        cx.run_until_parked();
+        let panel = cx.debug_bounds("switcher-panel").expect("switcher panel");
+        let row = cx.debug_bounds("switcher-0").expect("switcher row");
+        assert!(
+            row.size.width >= panel.size.width - px(2.),
+            "{row:?} in {panel:?}"
+        );
+        // One row: the panel hugs its content instead of filling the window.
+        assert!(
+            panel.size.height < px(120.),
+            "panel is {:?} tall",
+            panel.size.height
+        );
+    }
+}

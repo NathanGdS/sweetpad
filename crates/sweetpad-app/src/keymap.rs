@@ -3,12 +3,24 @@
 use gpui::KeyBinding;
 
 use crate::actions::*;
+use crate::views::dialog::DIALOG_CONTEXT;
+use crate::views::menu::{self, MENU_CONTEXT};
+use crate::views::quick_switcher::{QUICK_SWITCHER_CONTEXT, SelectNext, SelectPrev};
 
 /// Key context of the editor element.
 pub const EDITOR_CONTEXT: &str = "Editor";
+/// Key context of the main window.
+pub const WORKSPACE_CONTEXT: &str = "Workspace";
 
 pub fn bindings() -> Vec<KeyBinding> {
     let e = Some(EDITOR_CONTEXT);
+    let w = Some(WORKSPACE_CONTEXT);
+    // Arrows in the switcher's query field move through matches. Listed after the editor
+    // bindings so they win over Editor's up/down.
+    let switcher_query = format!("{QUICK_SWITCHER_CONTEXT} > {EDITOR_CONTEXT}");
+    let q = Some(switcher_query.as_str());
+    let m = Some(MENU_CONTEXT);
+    let d = Some(DIALOG_CONTEXT);
     vec![
         KeyBinding::new("left", MoveLeft, e),
         KeyBinding::new("right", MoveRight, e),
@@ -53,5 +65,20 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-y", Redo, e),
         KeyBinding::new("ctrl-shift-z", Redo, e),
         KeyBinding::new("escape", Cancel, e),
+        KeyBinding::new("ctrl-n", NewNote, w),
+        KeyBinding::new("ctrl-t", NewNote, w),
+        KeyBinding::new("ctrl-w", CloseTab, w),
+        KeyBinding::new("ctrl-tab", NextTab, w),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, w),
+        KeyBinding::new("ctrl-b", ToggleSidebar, w),
+        KeyBinding::new("ctrl-p", QuickSwitch, w),
+        KeyBinding::new("down", SelectNext, q),
+        KeyBinding::new("up", SelectPrev, q),
+        KeyBinding::new("down", menu::SelectNext, m),
+        KeyBinding::new("up", menu::SelectPrev, m),
+        KeyBinding::new("enter", Confirm, m),
+        KeyBinding::new("escape", Cancel, m),
+        KeyBinding::new("enter", Confirm, d),
+        KeyBinding::new("escape", Cancel, d),
     ]
 }
