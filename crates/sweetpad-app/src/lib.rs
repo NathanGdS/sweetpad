@@ -5,8 +5,10 @@ pub mod app_state;
 pub mod document;
 pub mod editor;
 pub mod keymap;
+pub mod logging;
 pub mod notes;
 pub mod persistence;
+pub mod startup;
 #[cfg(test)]
 pub mod test_support;
 pub mod theme;
@@ -59,23 +61,48 @@ pub fn run(options: Options) {
             .clone()
             .unwrap_or_else(sweetpad_core::store::Store::default_root);
         let state = AppState::new(root);
+        logging::init(&state.store.logs_dir());
+        log::info!("SweetPad {VERSION} starting");
         theme::init(Vec::new(), state.settings.theme.as_deref(), cx);
         cx.set_global(state);
         cx.bind_keys(keymap::bindings());
 
-        let bounds = Bounds::centered(None, size(px(900.), px(600.)), cx);
+        let window_bounds = persistence::saved_window(cx)
+            .map(persistence::window_bounds)
+            .unwrap_or_else(|| {
+                WindowBounds::Windowed(Bounds::centered(None, size(px(900.), px(600.)), cx))
+            });
+        let measure = options.measure_startup;
+        let exit_after_first_frame = options.exit_after_first_frame;
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 titlebar: Some(gpui::TitlebarOptions {
                     title: Some("SweetPad".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| Workspace::new(window, cx)),
+            |window, cx| {
+                if measure || exit_after_first_frame {
+                    window.on_next_frame(move |_, cx| {
+                        let ms = startup::StartupTimer::from_process_start().elapsed_ms();
+                        if measure {
+                            use std::io::Write;
+                            let line = startup::StartupTimer::report_line(ms);
+                            let _ = writeln!(std::io::stdout(), "{line}");
+                            log::info!("{line}");
+                        }
+                        if exit_after_first_frame {
+                            cx.quit();
+                        }
+                    });
+                }
+                cx.new(|cx| Workspace::new(window, cx))
+            },
         )
         .expect("failed to open the main window");
+        persistence::start_background_jobs(cx);
         cx.activate(true);
         // Last chance to get every note on disk.
         cx.on_app_quit(|cx| {

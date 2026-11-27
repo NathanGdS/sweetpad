@@ -169,6 +169,14 @@ impl Editor {
         self.scroll
     }
 
+    /// Restores a vertical scroll position (clamped on the next layout) instead of
+    /// scrolling to the caret.
+    pub fn set_scroll_y(&mut self, y: Pixels, cx: &mut Context<Self>) {
+        self.scroll.y = y.max(px(0.));
+        self.autoscroll_pending = false;
+        cx.notify();
+    }
+
     /// Where the text area was last painted (window coordinates).
     pub fn last_bounds(&self) -> Option<Bounds<Pixels>> {
         self.last_bounds

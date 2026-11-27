@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use gpui::{App, Entity, Global, WeakEntity};
+use gpui::{App, Bounds, Entity, Global, WeakEntity, WindowBounds, point, px, size};
+use sweetpad_core::index::Index;
+use sweetpad_core::session::{Session, WindowState};
 
 use crate::app_state::app_state;
 use crate::views::workspace::Workspace;
@@ -13,6 +15,65 @@ pub const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 pub const SAVE_POLL: Duration = Duration::from_secs(1);
 /// How long `flush_all` waits for the disk.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The saved session with notes that no longer exist dropped.
+pub fn load_session(index: &Index, cx: &App) -> Session {
+    let path = app_state(cx).store.session_path();
+    let mut session: Session = sweetpad_core::fsio::read_json_or_default(&path);
+    session.sanitize(index);
+    session
+}
+
+/// The saved window placement, read before the window opens.
+pub fn saved_window(cx: &App) -> Option<WindowState> {
+    let path = app_state(cx).store.session_path();
+    let mut session: Session = sweetpad_core::fsio::read_json_or_default(&path);
+    // Only the window matters here; sanitize also drops a window too small to be real.
+    session.sanitize(&Index::default());
+    session.window
+}
+
+pub fn window_state(bounds: WindowBounds) -> WindowState {
+    let (b, maximized) = match bounds {
+        WindowBounds::Windowed(b) => (b, false),
+        WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
+    };
+    WindowState {
+        x: f32::from(b.origin.x),
+        y: f32::from(b.origin.y),
+        width: f32::from(b.size.width),
+        height: f32::from(b.size.height),
+        maximized,
+    }
+}
+
+pub fn window_bounds(state: WindowState) -> WindowBounds {
+    let b = Bounds::new(
+        point(px(state.x), px(state.y)),
+        size(px(state.width), px(state.height)),
+    );
+    if state.maximized {
+        WindowBounds::Maximized(b)
+    } else {
+        WindowBounds::Windowed(b)
+    }
+}
+
+/// Work that must not delay the first frame: deleting trash older than 30 days.
+pub fn start_background_jobs(cx: &mut App) {
+    let state = app_state(cx);
+    let store = state.store.clone();
+    let now = state.now();
+    cx.background_executor()
+        .spawn(async move {
+            match store.purge_trash(now) {
+                Ok(0) => {}
+                Ok(n) => log::info!("purged {n} expired notes from the trash"),
+                Err(e) => log::warn!("can't purge the trash: {e}"),
+            }
+        })
+        .detach();
+}
 
 /// Open workspaces, so quit and window-close can flush them without a window handle
 /// (the closing window is borrowed while its close callback runs).
@@ -107,8 +168,8 @@ mod tests {
         }
         advance(cx, AUTOSAVE_DEBOUNCE.as_millis() as u64);
         wait_writes(cx);
-        // One write of the note plus one of index.json.
-        assert_eq!(writer.completed_ops() - before, 2);
+        // One write each of the note, index.json and session.json.
+        assert_eq!(writer.completed_ops() - before, 3);
     }
 
     #[gpui::test]
@@ -195,5 +256,178 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "precious");
         advance(cx, 1000);
         assert_eq!(ws.read_with(cx, |ws, cx| ws.save_notice(cx)), None);
+    }
+
+    fn titles(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        ws.read_with(cx, |ws, cx| {
+            ws.tabs
+                .iter()
+                .map(|d| d.read(cx).editor.read(cx).text().to_string())
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn restart_restores_tabs_active_and_cursor(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        {
+            let (ws, cx) = workspace(cx);
+            cx.simulate_input("alpha text");
+            cx.simulate_keystrokes("ctrl-n");
+            cx.simulate_input("beta text");
+            cx.simulate_keystrokes("ctrl-n");
+            cx.simulate_input("gamma text");
+            cx.update(|window, cx| ws.update(cx, |ws, cx| ws.activate_tab(1, window, cx)));
+            let editor = ws.read_with(cx, |ws, cx| ws.tabs[1].read(cx).editor.clone());
+            editor.update(cx, |e, cx| {
+                e.set_selection(
+                    sweetpad_core::selection::Selection { anchor: 2, head: 4 },
+                    cx,
+                )
+            });
+            cx.update(|_, cx| assert!(flush_all(cx)));
+        }
+        let (ws, cx) = workspace(cx);
+        assert_eq!(titles(&ws, cx), ["alpha text", "beta text", "gamma text"]);
+        assert_eq!(ws.read_with(cx, |ws, _| ws.active), 1);
+        let selection = ws.read_with(cx, |ws, cx| ws.tabs[1].read(cx).editor.read(cx).selection());
+        assert_eq!((selection.anchor, selection.head), (2, 4));
+        // The restored note is editable and keeps its id (no duplicate in recents).
+        cx.simulate_input("!");
+        assert_eq!(
+            titles(&ws, cx)[1],
+            "be! text",
+            "typing replaced the restored selection"
+        );
+        assert_eq!(
+            ws.read_with(cx, |ws, cx| ws.notes.read(cx).recents().len()),
+            3
+        );
+    }
+
+    #[gpui::test]
+    fn restore_skips_deleted_notes(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let store = Store::new(dir.path().to_path_buf());
+        let kept = {
+            let (ws, cx) = workspace(cx);
+            cx.simulate_input("kept");
+            cx.update(|_, cx| assert!(flush_all(cx)));
+            ws.read_with(cx, |ws, cx| ws.tabs[0].read(cx).note.clone())
+        };
+        let missing = sweetpad_core::ids::NoteId::generate();
+        let session = sweetpad_core::session::Session {
+            tabs: [missing.clone(), kept.clone()]
+                .into_iter()
+                .map(|note| sweetpad_core::session::TabState {
+                    note,
+                    anchor: 0,
+                    head: 0,
+                    scroll_y: 0.,
+                })
+                .collect(),
+            active: Some(0),
+            window: None,
+        };
+        std::fs::write(store.session_path(), serde_json::to_vec(&session).unwrap()).unwrap();
+        let (ws, cx) = workspace(cx);
+        assert_eq!(titles(&ws, cx), ["kept"]);
+        assert_eq!(
+            ws.read_with(cx, |ws, cx| ws.tabs[0].read(cx).note.clone()),
+            kept
+        );
+    }
+
+    #[gpui::test]
+    fn unloaded_tab_is_never_discarded(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let store = Store::new(dir.path().to_path_buf());
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("background");
+        cx.simulate_keystrokes("ctrl-w");
+        cx.update(|_, cx| assert!(flush_all(cx)));
+        let id = ws.read_with(cx, |ws, cx| ws.notes.read(cx).recents()[0].id.clone());
+        // A restored tab whose text is still being read.
+        let state = sweetpad_core::session::TabState {
+            note: id.clone(),
+            anchor: 3,
+            head: 3,
+            scroll_y: 0.,
+        };
+        ws.update(cx, |ws, cx| {
+            let doc = ws.new_loading_document(id.clone(), state.clone(), cx);
+            ws.tabs.insert(0, doc);
+            ws.active = 0;
+        });
+        let (read_only, saved) = ws.read_with(cx, |ws, cx| {
+            let doc = ws.tabs[0].read(cx);
+            (doc.editor.read(cx).is_read_only(), doc.tab_state(cx))
+        });
+        assert!(read_only, "a loading tab can't be typed in");
+        assert_eq!(saved, state, "the session keeps its saved cursor meanwhile");
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.close_tab(0, window, cx)));
+        cx.update(|_, cx| assert!(flush_all(cx)));
+        assert_eq!(
+            std::fs::read_to_string(store.plain_path(&id)).unwrap(),
+            "background"
+        );
+        assert!(ws.read_with(cx, |ws, cx| ws.notes.read(cx).get(&id).is_some()));
+    }
+
+    #[gpui::test]
+    fn session_is_saved_after_tab_change(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (_ws, cx) = workspace(cx);
+        cx.simulate_input("one");
+        cx.simulate_keystrokes("ctrl-n");
+        advance(cx, 600);
+        wait_writes(cx);
+        let path = Store::new(dir.path().to_path_buf()).session_path();
+        let session: sweetpad_core::session::Session =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(session.tabs.len(), 2);
+        assert_eq!(session.active, Some(1));
+
+        cx.simulate_keystrokes("ctrl-w");
+        advance(cx, 600);
+        wait_writes(cx);
+        let session: sweetpad_core::session::Session =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(session.tabs.len(), 1, "closing a tab is saved too");
+    }
+
+    #[gpui::test]
+    fn startup_purges_expired_trash(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let store = Store::new(dir.path().to_path_buf());
+        let day = 24 * 60 * 60 * 1000;
+        let now = test_support::START_MS;
+        let old = store.trash_path(
+            &sweetpad_core::ids::NoteId::generate(),
+            "txt",
+            now - 31 * day,
+        );
+        let fresh = store.trash_path(&sweetpad_core::ids::NoteId::generate(), "txt", now - day);
+        std::fs::create_dir_all(store.trash_dir()).unwrap();
+        std::fs::write(&old, "old").unwrap();
+        std::fs::write(&fresh, "fresh").unwrap();
+        cx.update(start_background_jobs);
+        cx.run_until_parked();
+        assert!(!old.exists(), "older than 30 days is deleted");
+        assert!(fresh.exists());
+    }
+
+    #[test]
+    fn window_state_round_trips() {
+        use gpui::{Bounds, WindowBounds, point, px, size};
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(800.), px(500.)));
+        for wb in [
+            WindowBounds::Windowed(bounds),
+            WindowBounds::Maximized(bounds),
+        ] {
+            let state = window_state(wb);
+            assert_eq!(window_bounds(state), wb);
+        }
+        assert!(window_state(WindowBounds::Maximized(bounds)).maximized);
     }
 }
