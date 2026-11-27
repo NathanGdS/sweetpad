@@ -2,10 +2,11 @@
 
 use gpui::{
     AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, prelude::FluentBuilder, px,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    Window, div, prelude::FluentBuilder, px,
 };
 use sweetpad_core::ids::NoteId;
+use sweetpad_core::session::{Session, TabState, WindowState};
 
 use super::dialog::{ConfirmDialog, DialogEvent};
 use super::menu::{Menu, MenuEvent, MenuItem};
@@ -32,8 +33,19 @@ pub struct Workspace {
     pub(crate) quick_switcher: Option<(Entity<QuickSwitcher>, Subscription)>,
     pub(crate) menu: Option<(Entity<Menu>, Subscription)>,
     pub(crate) dialog: Option<(Entity<ConfirmDialog>, Subscription)>,
+    /// The active note's last write failed.
+    save_failed: bool,
+    /// Poll ticks each open note has been failing for (retry every other tick).
+    failing_ticks: std::collections::HashMap<NoteId, u32>,
+    _save_poll: Task<()>,
+    /// Last known window placement, for the session file.
+    window_state: Option<WindowState>,
+    /// Throttles session writes: while set, a save is already scheduled.
+    session_task: Option<Task<()>>,
     window_title: String,
     _subscriptions: Vec<Subscription>,
+    /// Per-tab subscriptions, dropped when the tab closes.
+    pub(crate) doc_subscriptions: std::collections::HashMap<gpui::EntityId, [Subscription; 2]>,
 }
 
 impl Focusable for Workspace {
@@ -60,11 +72,182 @@ impl Workspace {
             quick_switcher: None,
             menu: None,
             dialog: None,
+            save_failed: false,
+            failing_ticks: Default::default(),
+            _save_poll: Task::ready(()),
+            window_state: Some(crate::persistence::window_state(window.window_bounds())),
+            session_task: None,
             window_title: String::new(),
             _subscriptions: vec![theme_changed, notes_changed],
+            doc_subscriptions: Default::default(),
         };
-        ws.new_note(window, cx);
+        let session = crate::persistence::load_session(ws.notes.read(cx).index(), cx);
+        ws.restore(session, window, cx);
+        if ws.tabs.is_empty() {
+            ws.new_note(window, cx);
+        }
+        let bounds_changed = cx.observe_window_bounds(window, |ws, window, cx| {
+            ws.window_state = Some(crate::persistence::window_state(window.window_bounds()));
+            ws.session_changed(cx);
+        });
+        ws._subscriptions.push(bounds_changed);
+        crate::persistence::register(&cx.entity(), cx);
+        window.on_window_should_close(cx, |_, cx| {
+            crate::persistence::flush_all(cx);
+            true
+        });
+        ws._save_poll = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(crate::persistence::SAVE_POLL)
+                    .await;
+                if this.update(cx, |ws, cx| ws.check_saves(cx)).is_err() {
+                    break;
+                }
+            }
+        });
         ws
+    }
+
+    /// Queues every open note, the index and the session for writing now.
+    pub fn flush(&mut self, cx: &mut Context<Self>) {
+        for doc in &self.tabs {
+            doc.update(cx, |doc, cx| doc.flush(cx));
+        }
+        self.notes.update(cx, |notes, cx| notes.flush(cx));
+        self.save_session(cx);
+    }
+
+    /// Reopens the session's tabs. Only the active tab's text is read now; the others
+    /// load in the background so the first frame is not delayed.
+    fn restore(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        let active = session.active.unwrap_or(0);
+        let store = app_state(cx).store.clone();
+        for (ix, tab) in session.tabs.into_iter().enumerate() {
+            let note = tab.note.clone();
+            if ix == active {
+                match read_note(&store, &note) {
+                    Ok(text) => {
+                        let doc = self.new_document(note, &text, cx);
+                        doc.update(cx, |doc, cx| doc.apply_state(&tab, cx));
+                        self.tabs.push(doc);
+                        self.active = self.tabs.len() - 1;
+                    }
+                    Err(e) => log::warn!("can't open note {}: {e}", note.as_str()),
+                }
+                continue;
+            }
+            let doc = self.new_loading_document(note.clone(), tab, cx);
+            self.tabs.push(doc);
+            let store = store.clone();
+            cx.spawn(async move |this, cx| {
+                let read = {
+                    let note = note.clone();
+                    cx.background_spawn(async move { read_note(&store, &note) })
+                        .await
+                };
+                this.update(cx, |ws, cx| ws.finish_loading(&note, read, cx))
+                    .ok();
+            })
+            .detach();
+        }
+        self.focus_active(window, cx);
+    }
+
+    fn finish_loading(
+        &mut self,
+        note: &NoteId,
+        read: std::io::Result<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.tab_index(note, cx) else {
+            return;
+        };
+        match read {
+            Ok(text) => {
+                let doc = self.tabs[ix].clone();
+                doc.update(cx, |doc, cx| doc.finish_loading(&text, cx));
+            }
+            Err(e) => {
+                // The file stays where it is; the note can be reopened from recents.
+                log::warn!("can't open note {}: {e}", note.as_str());
+                let doc = self.tabs.remove(ix);
+                self.doc_subscriptions.remove(&doc.entity_id());
+                if self.active > ix {
+                    self.active -= 1;
+                }
+                self.active = self.active.min(self.tabs.len().saturating_sub(1));
+            }
+        }
+        cx.notify();
+    }
+
+    /// The session as it is now.
+    pub fn capture_session(&self, cx: &gpui::App) -> Session {
+        Session {
+            tabs: self.tabs.iter().map(|d| d.read(cx).tab_state(cx)).collect(),
+            active: (!self.tabs.is_empty()).then_some(self.active),
+            window: self.window_state,
+        }
+    }
+
+    /// Schedules a session write (at most one every `AUTOSAVE_DEBOUNCE`).
+    fn session_changed(&mut self, cx: &mut Context<Self>) {
+        if self.session_task.is_some() {
+            return;
+        }
+        self.session_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::persistence::AUTOSAVE_DEBOUNCE)
+                .await;
+            this.update(cx, |ws, cx| ws.save_session(cx)).ok();
+        }));
+    }
+
+    fn save_session(&mut self, cx: &mut Context<Self>) {
+        self.session_task = None;
+        let session = self.capture_session(cx);
+        let state = app_state(cx);
+        match serde_json::to_vec_pretty(&session) {
+            Ok(bytes) => state.writer.write(state.store.session_path(), bytes),
+            Err(e) => log::error!("can't serialize the session: {e}"),
+        }
+    }
+
+    /// "Not saved — retrying" while the active note's last write failed.
+    pub fn save_notice(&self, _: &gpui::App) -> Option<String> {
+        self.save_failed
+            .then(|| "Not saved \u{2014} retrying".to_string())
+    }
+
+    /// Runs every `SAVE_POLL`: retries failed notes every other tick and updates the notice.
+    fn check_saves(&mut self, cx: &mut Context<Self>) {
+        let failures = app_state(cx).writer.failures();
+        let mut ticks = std::mem::take(&mut self.failing_ticks);
+        for doc in self.tabs.clone() {
+            let (id, path) = {
+                let doc = doc.read(cx);
+                (doc.note.clone(), doc.path(cx))
+            };
+            if !failures.iter().any(|(p, _)| *p == path) {
+                continue;
+            }
+            let n = ticks.remove(&id).unwrap_or(0) + 1;
+            if n.is_multiple_of(2) {
+                doc.update(cx, |doc, cx| doc.write(cx));
+            }
+            self.failing_ticks.insert(id, n);
+        }
+        let failed = self
+            .active_document()
+            .is_some_and(|doc| doc.read(cx).save_failed(cx));
+        if failed != self.save_failed {
+            if failed {
+                log::warn!("the active note could not be saved; retrying");
+            }
+            self.save_failed = failed;
+            cx.notify();
+        }
     }
 
     /// Creates an empty note in a tab right after the active one and focuses it.
@@ -83,6 +266,7 @@ impl Workspace {
         self.tabs.insert(ix, doc);
         self.active = ix;
         self.focus_active(window, cx);
+        self.session_changed(cx);
         cx.notify();
     }
 
@@ -117,10 +301,11 @@ impl Workspace {
         let Some(doc) = self.remove_tab(ix, window, cx) else {
             return;
         };
+        doc.update(cx, |doc, cx| doc.flush(cx));
         let (id, untouched) = {
             let doc = doc.read(cx);
             let empty = doc.editor.read(cx).text().is_empty();
-            (doc.note.clone(), empty && !doc.ever_edited)
+            (doc.note.clone(), doc.loaded && empty && !doc.ever_edited)
         };
         if untouched {
             self.notes.update(cx, |notes, cx| notes.discard(&id, cx));
@@ -129,8 +314,10 @@ impl Workspace {
 
     /// Closes the note's tab (if open) and moves the note to the trash.
     pub fn delete_note(&mut self, id: &NoteId, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.tab_index(id, cx) {
-            self.remove_tab(ix, window, cx);
+        if let Some(ix) = self.tab_index(id, cx)
+            && let Some(doc) = self.remove_tab(ix, window, cx)
+        {
+            doc.update(cx, |doc, _| doc.cancel_autosave());
         }
         self.notes.update(cx, |notes, cx| notes.delete(id, cx));
     }
@@ -145,9 +332,11 @@ impl Workspace {
             return None;
         }
         let doc = self.tabs.remove(ix);
+        self.doc_subscriptions.remove(&doc.entity_id());
         if self.active > ix || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
+        self.session_changed(cx);
         self.focus_active(window, cx);
         cx.notify();
         Some(doc)
@@ -314,13 +503,31 @@ impl Workspace {
         text: &str,
         cx: &mut Context<Self>,
     ) -> Entity<Document> {
-        let style = editor_style(cx);
         let doc = cx.new(|cx| Document::new(note, text, cx));
+        self.wire_document(doc, cx)
+    }
+
+    pub(crate) fn new_loading_document(
+        &mut self,
+        note: NoteId,
+        state: TabState,
+        cx: &mut Context<Self>,
+    ) -> Entity<Document> {
+        let doc = cx.new(|cx| Document::loading(note, state, cx));
+        self.wire_document(doc, cx)
+    }
+
+    /// Styles the document's editor and subscribes to its changes.
+    fn wire_document(&mut self, doc: Entity<Document>, cx: &mut Context<Self>) -> Entity<Document> {
+        let style = editor_style(cx);
         doc.read(cx)
             .editor
             .clone()
             .update(cx, |editor, cx| editor.set_style(style, cx));
-        let observe = cx.observe(&doc, |_, _, cx| cx.notify());
+        let observe = cx.observe(&doc, |ws, _, cx| {
+            ws.session_changed(cx);
+            cx.notify();
+        });
         let edited = cx.subscribe(&doc, |ws, doc, event, cx| match event {
             DocumentEvent::Edited => {
                 let (id, title) = {
@@ -331,7 +538,8 @@ impl Workspace {
                     .update(cx, |notes, cx| notes.touch(&id, Some(title), cx));
             }
         });
-        self._subscriptions.extend([observe, edited]);
+        self.doc_subscriptions
+            .insert(doc.entity_id(), [observe, edited]);
         doc
     }
 
@@ -341,8 +549,14 @@ impl Workspace {
 
     pub fn activate_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
+            if ix != self.active
+                && let Some(doc) = self.active_document().cloned()
+            {
+                doc.update(cx, |doc, cx| doc.flush(cx));
+            }
             self.active = ix;
             self.focus_active(window, cx);
+            self.session_changed(cx);
             cx.notify();
         }
     }
@@ -427,6 +641,14 @@ impl Workspace {
     }
 }
 
+/// A note's text; a note that was never saved is empty.
+fn read_note(store: &sweetpad_core::store::Store, note: &NoteId) -> std::io::Result<String> {
+    match store.read_plain(note) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        other => other,
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = self.title_for_window(cx);
@@ -451,7 +673,7 @@ impl Render for Workspace {
         let status = status_bar::StatusBar {
             position: SharedString::from(self.status_text(cx)),
             path: None,
-            notice: None,
+            notice: self.save_notice(cx).map(SharedString::from),
         };
         div()
             .key_context(WORKSPACE_CONTEXT)
@@ -1102,5 +1324,19 @@ mod tests {
             "panel is {:?} tall",
             panel.size.height
         );
+    }
+
+    #[gpui::test]
+    fn closed_tab_drops_its_subscriptions(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("a");
+        let base = ws.read_with(cx, |ws, _| ws.doc_subscriptions.len());
+        for _ in 0..5 {
+            cx.simulate_keystrokes("ctrl-n");
+            cx.simulate_input("b");
+            cx.simulate_keystrokes("ctrl-w");
+        }
+        assert_eq!(ws.read_with(cx, |ws, _| ws.doc_subscriptions.len()), base);
     }
 }

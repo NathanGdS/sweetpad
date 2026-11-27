@@ -4906,12 +4906,14 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "futures",
  "gpui",
  "gpui_platform",
  "log",
  "serde_json",
  "sweetpad-core",
  "tempfile",
+ "windows-sys",
 ]
 
 [[package]]

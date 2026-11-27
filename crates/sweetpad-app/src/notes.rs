@@ -1,11 +1,12 @@
 //! Every note's metadata (the index) as an entity. Each change is queued to `index.json`
 //! through the disk writer.
 
-use gpui::{App, Context, EventEmitter};
+use gpui::{App, Context, EventEmitter, Task};
 use sweetpad_core::ids::NoteId;
 use sweetpad_core::index::{Index, NoteMeta};
 
 use crate::app_state::app_state;
+use crate::persistence::AUTOSAVE_DEBOUNCE;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotesEvent {
@@ -14,6 +15,9 @@ pub enum NotesEvent {
 
 pub struct Notes {
     index: Index,
+    /// The index changed since it was last queued for writing.
+    dirty: bool,
+    save_task: Option<Task<()>>,
 }
 
 impl EventEmitter<NotesEvent> for Notes {}
@@ -23,6 +27,8 @@ impl Notes {
     pub fn load(cx: &App) -> Notes {
         Notes {
             index: app_state(cx).store.load_index(),
+            dirty: false,
+            save_task: None,
         }
     }
 
@@ -102,13 +108,27 @@ impl Notes {
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.dirty = true;
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTOSAVE_DEBOUNCE).await;
+            this.update(cx, |notes, cx| notes.flush(cx)).ok();
+        }));
+        cx.emit(NotesEvent::IndexChanged);
+        cx.notify();
+    }
+
+    /// Queues `index.json` now if it changed.
+    pub fn flush(&mut self, cx: &mut Context<Self>) {
+        self.save_task = None;
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
         let state = app_state(cx);
         match serde_json::to_vec_pretty(&self.index) {
             Ok(bytes) => state.writer.write(state.store.index_path(), bytes),
             Err(e) => log::error!("can't serialize the index: {e}"),
         }
-        cx.emit(NotesEvent::IndexChanged);
-        cx.notify();
     }
 }
 
@@ -124,7 +144,10 @@ mod tests {
         let notes = cx.update(|cx| cx.new(|cx| Notes::load(cx)));
         let id = notes.update(cx, |n, cx| n.create(cx));
         test_support::advance_clock(1000);
-        notes.update(cx, |n, cx| n.touch(&id, Some("Hello".into()), cx));
+        notes.update(cx, |n, cx| {
+            n.touch(&id, Some("Hello".into()), cx);
+            n.flush(cx);
+        });
         test_support::flush(cx);
         let on_disk = sweetpad_core::store::Store::new(dir.path().to_path_buf()).load_index();
         let meta = on_disk.get(&id).expect("saved");
