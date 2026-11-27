@@ -1,0 +1,19 @@
+# Official Dracula palette: https://draculatheme.com/contribute
+id = "dracula"
+name = "Dracula"
+appearance = "dark"
+
+[colors]
+background = "#282a36"
+foreground = "#f8f8f2"
+muted = "#6272a4"
+border = "#191a21"
+accent = "#bd93f9"
+danger = "#ff5555"
+sidebar.background = "#21222c"
+tab.active_background = "#282a36"
+tab.inactive_background = "#21222c"
+editor.selection = "#44475a"
+editor.cursor = "#f8f8f2"
+editor.find_match = "#ffb86c66"
+status_bar.background = "#191a21"

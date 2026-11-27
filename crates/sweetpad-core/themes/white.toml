@@ -1,0 +1,18 @@
+id = "white"
+name = "White"
+appearance = "light"
+
+[colors]
+background = "#ffffff"
+foreground = "#1f2328"
+muted = "#6e7781"
+border = "#d0d7de"
+accent = "#0969da"
+danger = "#cf222e"
+sidebar.background = "#f6f8fa"
+tab.active_background = "#ffffff"
+tab.inactive_background = "#f6f8fa"
+editor.selection = "#b6d6fd"
+editor.cursor = "#1f2328"
+editor.find_match = "#ffdf5d99"
+status_bar.background = "#f6f8fa"

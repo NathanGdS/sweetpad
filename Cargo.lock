@@ -4726,9 +4726,11 @@ dependencies = [
  "dirs",
  "log",
  "proptest",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",
+ "toml 0.8.23",
  "ulid",
  "unicode-segmentation",
 ]
