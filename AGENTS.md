@@ -17,11 +17,21 @@ Every spec lives in `docs/specs/<spec-title>/` (kebab-case): `design.md`, `plan.
 
 ```
 crates/sweetpad-core   GPUI-free, network-free logic (buffer, storage, crypto, themes, plugins, update verification)
-crates/sweetpad-app    GPUI app (binary "sweetpad"): views, editor element, autosave, updater
+crates/sweetpad-app    GPUI app (binary "sweetpad"): views, editor element, autosave, single instance, updater
 xtask                  release helpers (keygen, sign, manifest, icon)
-installer/             NSIS installer
+installer/             NSIS per-user installer (sweetpad.nsi)
 scripts/               release.sh, release_test.sh, measure-startup.ps1
 ```
+
+## Commands
+
+- `make dev`: run debug build
+- `make build`: build `target/release/sweetpad.exe`
+- `make test`: run `test-core`, `test-app` (`sweetpad-app` + `xtask`), and `test-scripts` (`scripts/release_test.sh`)
+- `make lint`: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`
+- `make measure`: run `scripts/measure-startup.ps1` (verifies median `startup_ms < 300 ms`)
+- `make installer`: build NSIS installer in `dist-release/`
+- `make release`: run `scripts/release.sh` (tags and pushes `v*` to trigger `.github/workflows/release.yml`)
 
 ## Rules
 
