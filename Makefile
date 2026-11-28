@@ -33,7 +33,7 @@ test-app:
 
 # Release script tests (throwaway repos, no network)
 test-scripts:
-	@if [ -f scripts/release_test.sh ]; then $(BASH) scripts/release_test.sh; else echo "no release script tests yet"; fi
+	$(BASH) scripts/release_test.sh
 
 # Format check and clippy
 lint:
@@ -48,7 +48,7 @@ fmt:
 installer: build
 	@command -v makensis >/dev/null || { echo "makensis not found: install NSIS (https://nsis.sourceforge.io) or use CI"; exit 1; }
 	mkdir -p dist-release
-	makensis -DVERSION=$(VERSION) -DSRC_EXE=target\release\sweetpad.exe -DOUT_FILE=dist-release\sweetpad-$(VERSION)-windows-amd64-setup.exe installer\sweetpad.nsi
+	makensis -DVERSION=$(VERSION) -DSRC_EXE=..\target\release\sweetpad.exe -DOUT_FILE=..\dist-release\sweetpad-$(VERSION)-windows-amd64-setup.exe installer/sweetpad.nsi
 
 # Measure time to first frame of the release exe
 measure: build
