@@ -206,8 +206,8 @@ impl Editor {
 
     pub fn set_selection(&mut self, selection: Selection, cx: &mut Context<Self>) {
         let selection = Selection {
-            anchor: self.buffer.clip(selection.anchor),
-            head: self.buffer.clip(selection.head),
+            anchor: self.buffer.clip_grapheme(selection.anchor),
+            head: self.buffer.clip_grapheme(selection.head),
         };
         self.goal_x = None;
         self.autoscroll_pending = true;
@@ -644,8 +644,8 @@ impl Editor {
 
     fn after_history_step(&mut self, selection: Selection, w: &mut Window, cx: &mut Context<Self>) {
         self.selection = Selection {
-            anchor: self.buffer.clip(selection.anchor),
-            head: self.buffer.clip(selection.head),
+            anchor: self.buffer.clip_grapheme(selection.anchor),
+            head: self.buffer.clip_grapheme(selection.head),
         };
         self.marked_range = None;
         self.goal_x = None;

@@ -239,7 +239,8 @@ impl Editor {
                 Ok(i) | Err(i) => i,
             };
         let col = self.buffer_col_from_display(line, col);
-        self.buffer.clip(self.buffer.line_range(line).start + col)
+        self.buffer
+            .clip_grapheme(self.buffer.line_range(line).start + col)
     }
 
     /// Row index (within its line) and x of a buffer offset.
@@ -286,7 +287,7 @@ impl Editor {
         };
         let col = self.buffer_col_from_display(target_line, col);
         self.buffer
-            .clip(self.buffer.line_range(target_line).start + col)
+            .clip_grapheme(self.buffer.line_range(target_line).start + col)
     }
 
     /// x of the caret within its row (the starting goal for Up/Down).
