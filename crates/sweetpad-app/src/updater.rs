@@ -264,7 +264,11 @@ impl Updater {
     pub fn install(&mut self, cx: &mut Context<Self>) {
         if !self.installed {
             let url = match &self.status {
-                UpdateStatus::Available { notes, .. } if !notes.is_empty() => notes.clone(),
+                UpdateStatus::Available { notes, .. }
+                    if sweetpad_core::update::is_release_page(notes) =>
+                {
+                    notes.clone()
+                }
                 _ => RELEASES_URL.to_string(),
             };
             cx.open_url(&url);
