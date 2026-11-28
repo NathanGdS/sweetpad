@@ -59,6 +59,11 @@ pub struct Workspace {
     closed: Vec<Entity<Document>>,
     /// Poll ticks the index or session file has been failing for.
     failing_meta_ticks: u32,
+    /// Protect key derivations still running; closing waits for them, or the note would
+    /// silently stay unprotected.
+    protecting: u32,
+    /// The window was asked to close while a note was being protected.
+    close_after_protect: bool,
     _save_poll: Task<()>,
     /// Last known window placement, for the session file.
     window_state: Option<WindowState>,
@@ -113,6 +118,8 @@ impl Workspace {
             failing_ticks: Default::default(),
             closed: Vec::new(),
             failing_meta_ticks: 0,
+            protecting: 0,
+            close_after_protect: false,
             _save_poll: Task::ready(()),
             window_state: Some(crate::persistence::window_state(window.window_bounds())),
             session_task: None,
@@ -140,6 +147,16 @@ impl Workspace {
         crate::persistence::register(&cx.entity(), cx);
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
+            let protecting = this
+                .update(cx, |ws, _| {
+                    ws.close_after_protect = ws.protecting > 0;
+                    ws.close_after_protect
+                })
+                .unwrap_or(false);
+            if protecting {
+                // Closes once the note is sealed (see `finish_protect`).
+                return false;
+            }
             if crate::persistence::flush_and_check(cx) {
                 return true;
             }
@@ -1143,6 +1160,7 @@ impl Workspace {
             (d.note.clone(), d.editor.read(cx).text().to_string())
         };
         let sealed_text = text.clone();
+        self.protecting += 1;
         cx.spawn_in(window, async move |this, cx| {
             let derived = cx
                 .background_spawn(async move {
@@ -1190,8 +1208,28 @@ impl Workspace {
                 }
             })
             .ok();
+            this.update_in(cx, |ws, window, cx| ws.finish_protect(window, cx))
+                .ok();
         })
         .detach();
+    }
+
+    /// One protect derivation ended; closes the window if that was asked meanwhile.
+    fn finish_protect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.protecting = self.protecting.saturating_sub(1);
+        if self.protecting > 0 || !self.close_after_protect {
+            return;
+        }
+        self.close_after_protect = false;
+        let this = cx.entity().downgrade();
+        // Outside this update: flushing updates every workspace.
+        window.defer(cx, move |window, cx| {
+            if crate::persistence::flush_and_check(cx) {
+                window.remove_window();
+            } else {
+                this.update(cx, |ws, cx| ws.confirm_close(window, cx)).ok();
+            }
+        });
     }
 
     /// Flushes and locks the active protected document (wipes text and key from memory).
@@ -2225,6 +2263,35 @@ mod tests {
         // Typing goes to the newly focused tab.
         cx.simulate_input("!");
         assert_eq!(open_titles(&ws, cx), ["a", "b!", "c"]);
+    }
+
+    #[gpui::test]
+    fn closing_while_protecting_waits_for_the_seal(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        cx.executor().allow_parking();
+        let store = sweetpad_core::store::Store::new(dir.path().to_path_buf());
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("secret");
+        cx.update(|_, cx| assert!(crate::persistence::flush_all(cx)));
+        let doc = ws.read_with(cx, |ws, _| ws.tabs[0].clone());
+        let id = doc.read_with(cx, |d, _| d.note.clone());
+
+        ws.update_in(cx, |ws, window, cx| {
+            ws.protect_document(doc.clone(), "pw".into(), window, cx)
+        });
+        // Closed before the key is derived.
+        let writer = cx.update(|_, cx| app_state(cx).writer.clone());
+        assert!(!cx.simulate_close(), "waits for protection to finish");
+        cx.run_until_parked();
+        assert!(writer.flush(std::time::Duration::from_secs(15)));
+
+        assert!(cx.windows().is_empty(), "then closes");
+        assert!(!store.plain_path(&id).exists(), "no plain copy left");
+        let sealed = store.read_sealed(&id).unwrap();
+        assert_eq!(
+            sweetpad_core::crypto::open("pw", &sealed).unwrap().0,
+            "secret"
+        );
     }
 
     #[gpui::test]
