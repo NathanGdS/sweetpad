@@ -16,12 +16,12 @@ const WIDTH: f32 = 240.;
 
 pub struct MenuItem {
     /// Stable id, used for the row's element id.
-    pub id: &'static str,
+    pub id: SharedString,
     pub label: SharedString,
     pub shortcut: Option<&'static str>,
     pub action: Box<dyn Action>,
     /// `Some(why)` greys the row out and shows `why`.
-    pub disabled: Option<&'static str>,
+    pub disabled: Option<SharedString>,
 }
 
 pub enum MenuEvent {
@@ -105,10 +105,11 @@ impl Render for Menu {
         let rows = self.items.iter().enumerate().map(|(ix, item)| {
             let enabled = item.disabled.is_none();
             let selected = self.selected == Some(ix);
-            let id = item.id;
+            let id = item.id.clone();
+            let selector_id = id.clone();
             div()
                 .id(ElementId::Name(format!("menu-item-{id}").into()))
-                .debug_selector(move || format!("menu-item-{id}"))
+                .debug_selector(move || format!("menu-item-{selector_id}"))
                 .px(px(12.))
                 .py(px(6.))
                 .flex()
@@ -127,7 +128,7 @@ impl Render for Menu {
                         .flex()
                         .flex_col()
                         .child(item.label.clone())
-                        .when_some(item.disabled, |d, why| {
+                        .when_some(item.disabled.clone(), |d, why| {
                             d.child(div().text_size(px(11.)).child(why))
                         }),
                 )

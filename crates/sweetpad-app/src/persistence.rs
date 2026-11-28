@@ -59,7 +59,8 @@ pub fn window_bounds(state: WindowState) -> WindowBounds {
     }
 }
 
-/// Work that must not delay the first frame: deleting trash older than 30 days.
+/// Work that must not delay the first frame: deleting trash older than 30 days and
+/// scanning `plugins/`.
 pub fn start_background_jobs(cx: &mut App) {
     let state = app_state(cx);
     let store = state.store.clone();
@@ -73,6 +74,7 @@ pub fn start_background_jobs(cx: &mut App) {
             }
         })
         .detach();
+    crate::theme::scan_plugins_async(cx);
 }
 
 /// Open workspaces, so quit and window-close can flush them without a window handle
