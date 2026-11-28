@@ -364,6 +364,60 @@ mod tests {
     }
 
     #[gpui::test]
+    fn failed_move_to_trash_is_retried(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let store = Store::new(dir.path().to_path_buf());
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("to be deleted");
+        wait_writes(cx);
+        cx.update(|_, cx| assert!(flush_all(cx)));
+        let path = note_path(&ws, 0, cx);
+        assert!(path.exists());
+        // A file where trash/ should be: the move fails.
+        std::fs::write(store.trash_dir(), b"").unwrap();
+        let id = ws.read_with(cx, |ws, cx| ws.tabs[0].read(cx).note.clone());
+        ws.update_in(cx, |ws, window, cx| ws.delete_note(&id, window, cx));
+        wait_writes(cx);
+        assert!(path.exists(), "still in notes/ after the failed move");
+
+        std::fs::remove_file(store.trash_dir()).unwrap();
+        for _ in 0..2 {
+            advance(cx, 1000);
+            wait_writes(cx);
+        }
+
+        assert!(!path.exists(), "moved on a later try");
+        let trashed = std::fs::read_dir(store.trash_dir()).unwrap().count();
+        assert_eq!(trashed, 1);
+        assert!(
+            cx.update(|_, cx| crate::app_state::app_state(cx).writer.failures())
+                .is_empty()
+        );
+    }
+
+    #[gpui::test]
+    fn startup_saves_an_index_repaired_on_load(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let store = Store::new(dir.path().to_path_buf());
+        std::fs::create_dir_all(store.notes_dir()).unwrap();
+        let id = sweetpad_core::ids::NoteId::generate();
+        std::fs::write(store.sealed_path(&id), b"SPAD").unwrap();
+        let mut index = sweetpad_core::index::Index::default();
+        index.upsert(sweetpad_core::index::NoteMeta::new(
+            id,
+            1,
+            Some("Secret title".into()),
+        ));
+        sweetpad_core::fsio::write_json(&store.index_path(), &index).unwrap();
+
+        let (_ws, cx) = workspace(cx);
+        wait_writes(cx);
+
+        let on_disk = std::fs::read_to_string(store.index_path()).unwrap();
+        assert!(!on_disk.contains("Secret title"), "{on_disk}");
+    }
+
+    #[gpui::test]
     fn closing_window_with_unsaved_notes_asks_first(cx: &mut TestAppContext) {
         let dir = test_support::init(cx);
         let (_ws, cx) = workspace(cx);

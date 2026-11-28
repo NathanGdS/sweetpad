@@ -82,7 +82,12 @@ impl Workspace {
             .observe_global_in::<crate::theme::CurrentTheme>(window, |ws, _, cx| {
                 ws.apply_editor_style(cx)
             });
-        let notes = cx.new(|cx| Notes::load(cx));
+        let notes = cx.new(|cx| {
+            let mut notes = Notes::load(cx);
+            // Write back an index repaired on load (no-op when nothing changed).
+            notes.flush(cx);
+            notes
+        });
         let notes_changed = cx.observe(&notes, |_, _, cx| cx.notify());
         let mut subscriptions = vec![theme_changed, notes_changed];
         if let Some(crate::updater::GlobalUpdater(updater)) =
@@ -331,6 +336,7 @@ impl Workspace {
         } else {
             self.failing_meta_ticks = 0;
         }
+        self.notes.update(cx, |notes, cx| notes.retry_trash(cx));
         self.closed.retain(|doc| {
             let path = doc.read(cx).path(cx);
             writer.pending(&path) || writer.failures().iter().any(|(p, _)| *p == path)
