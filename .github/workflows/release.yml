@@ -1,0 +1,76 @@
+# Builds the Windows installer, signs it, generates latest.json and publishes a GitHub release.
+# Runs only when a version tag is pushed: use `make release` (scripts/release.sh).
+# Tag format: v0.1.0 (stable) or v0.1.0-beta.1 (prerelease).
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build installer and publish
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          SWEETPAD_VERSION="$VERSION" cargo build --release -p sweetpad-app
+
+      - name: Build NSIS installer
+        shell: bash
+        run: |
+          if ! command -v makensis >/dev/null 2>&1; then
+            choco install nsis -y
+          fi
+          mkdir -p dist-release
+          setup="dist-release/sweetpad-${VERSION}-windows-amd64-setup.exe"
+          makensis -DVERSION="${VERSION}" -DSRC_EXE='..\target\release\sweetpad.exe' -DOUT_FILE="..\${setup}" installer/sweetpad.nsi
+          cp target/release/sweetpad.exe "dist-release/sweetpad-${VERSION}-windows-amd64.exe"
+          ls -l dist-release
+
+      - name: Sign installer and write latest.json
+        shell: bash
+        env:
+          SWEETPAD_SIGNING_KEY: ${{ secrets.SWEETPAD_SIGNING_KEY }}
+        run: |
+          [ -n "$SWEETPAD_SIGNING_KEY" ] || { echo "::error::secret SWEETPAD_SIGNING_KEY is not set"; exit 1; }
+          setup="dist-release/sweetpad-${VERSION}-windows-amd64-setup.exe"
+          sig=$(cargo run -p xtask -- sign "$setup")
+          cargo run -p xtask -- manifest \
+            --version "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$GITHUB_REF_NAME" \
+            --setup "$setup" \
+            --signature "$sig" \
+            --out dist-release/latest.json
+          cat dist-release/latest.json
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist-release/sweetpad-${{ env.VERSION }}-windows-amd64-setup.exe
+            dist-release/sweetpad-${{ env.VERSION }}-windows-amd64.exe
+            dist-release/latest.json
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true

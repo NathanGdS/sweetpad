@@ -56,4 +56,4 @@ jobs:
         run: |
           git config --global user.email ci@example.com
           git config --global user.name ci
-          if [ -f scripts/release_test.sh ]; then bash scripts/release_test.sh; else echo "no release script tests yet"; fi
+          bash scripts/release_test.sh
