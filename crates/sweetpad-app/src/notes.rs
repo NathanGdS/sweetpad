@@ -5,7 +5,7 @@ use std::path::Path;
 
 use gpui::{App, Context, EventEmitter, Task};
 use sweetpad_core::ids::NoteId;
-use sweetpad_core::index::{Index, NoteMeta};
+use sweetpad_core::index::{Index, NoteMeta, TrashedNote};
 use sweetpad_core::note::title_from_content;
 use sweetpad_core::textfile::TextFile;
 
@@ -22,8 +22,8 @@ pub struct Notes {
     /// The index changed since it was last queued for writing.
     dirty: bool,
     save_task: Option<Task<()>>,
-    /// Moves to `trash/` not known to be done yet: (from, to). A failed move is retried
-    /// so the file isn't left in `notes/` without an index entry.
+    /// Moves into or out of `trash/` not known to be done yet: (from, to). A failed move
+    /// is retried so the file and its index entry don't disagree.
     trashing: Vec<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
@@ -126,22 +126,100 @@ impl Notes {
         }
     }
 
-    /// Moves the note's file to `trash/` (purged after 30 days) and drops it from the index.
+    /// Moves the note to the trash (its file to `trash/`, purged after 30 days).
     pub fn delete(&mut self, id: &NoteId, cx: &mut Context<Self>) {
-        let Some(meta) = self.index.remove(id) else {
+        let state = app_state(cx);
+        let Some(entry) = self.index.trash_note(id, state.now()).cloned() else {
             return;
         };
-        let state = app_state(cx);
-        let now = state.now();
-        let (from, ext) = if meta.protected {
-            (state.store.sealed_path(id), "spad")
-        } else {
-            (state.store.plain_path(id), "txt")
-        };
-        let to = state.store.trash_path(id, ext, now);
+        let from = Self::note_path(&entry.meta, cx);
+        let to = state.store.trashed_path(&entry);
+        self.forget_moves(id);
         state.writer.rename(from.clone(), to.clone());
         self.trashing.push((from, to));
         self.changed(cx);
+    }
+
+    /// Puts a trashed note back. False if it isn't in the trash.
+    pub fn restore(&mut self, id: &NoteId, cx: &mut Context<Self>) -> bool {
+        let Some(entry) = self.index.restore(id) else {
+            return false;
+        };
+        let state = app_state(cx);
+        let from = state.store.trashed_path(&entry);
+        let to = Self::note_path(&entry.meta, cx);
+        self.forget_moves(id);
+        state.writer.rename(from.clone(), to.clone());
+        self.trashing.push((from, to));
+        self.changed(cx);
+        true
+    }
+
+    /// Wipes a trashed note's file and forgets it.
+    pub fn delete_forever(&mut self, id: &NoteId, cx: &mut Context<Self>) {
+        if let Some(entry) = self.index.forget_trashed(id) {
+            self.forget_moves(id);
+            let state = app_state(cx);
+            state
+                .writer
+                .wipe_and_remove(state.store.trashed_path(&entry));
+            self.changed(cx);
+        }
+    }
+
+    /// Deletes every trashed note for good.
+    pub fn empty_trash(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<NoteId> = self.index.trash.iter().map(|t| t.meta.id.clone()).collect();
+        for id in &ids {
+            self.delete_forever(id, cx);
+        }
+    }
+
+    /// The trash, most recently deleted first, without notes already due for purging.
+    pub fn trashed(&self, cx: &App) -> Vec<TrashedNote> {
+        let now = app_state(cx).now();
+        self.index
+            .trashed()
+            .into_iter()
+            .filter(|t| now - t.deleted_at <= sweetpad_core::store::TRASH_RETENTION_MS)
+            .cloned()
+            .collect()
+    }
+
+    /// Names a note (a blank name goes back to its first line). Protected notes can't
+    /// be named: the name would sit in `index.json` in plain text.
+    pub fn rename(&mut self, id: &NoteId, name: &str, cx: &mut Context<Self>) -> bool {
+        let name = name.trim();
+        let Some(meta) = self.index.get_mut(id) else {
+            return false;
+        };
+        if meta.protected {
+            return false;
+        }
+        meta.name = (!name.is_empty()).then(|| name.to_string());
+        self.changed(cx);
+        true
+    }
+
+    /// Where a note's text lives in `notes/`.
+    fn note_path(meta: &NoteMeta, cx: &App) -> std::path::PathBuf {
+        let store = &app_state(cx).store;
+        if meta.protected {
+            store.sealed_path(&meta.id)
+        } else {
+            store.plain_path(&meta.id)
+        }
+    }
+
+    /// Stops retrying earlier moves of this note: a newer move replaces them.
+    fn forget_moves(&mut self, id: &NoteId) {
+        let name = id.as_str();
+        self.trashing.retain(|(from, _)| {
+            !from
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(name))
+        });
     }
 
     /// Re-queues moves to the trash that failed; forgets the ones that are done.
@@ -254,5 +332,125 @@ mod tests {
             .collect();
         assert_eq!(trashed.len(), 1);
         assert!(trashed[0].starts_with(kept.as_str()) && trashed[0].ends_with(".txt"));
+    }
+
+    fn note_with_text(
+        notes: &gpui::Entity<Notes>,
+        store: &sweetpad_core::store::Store,
+        text: &str,
+        cx: &mut TestAppContext,
+    ) -> NoteId {
+        let id = notes.update(cx, |n, cx| n.create(cx));
+        std::fs::create_dir_all(store.notes_dir()).unwrap();
+        std::fs::write(store.plain_path(&id), text).unwrap();
+        id
+    }
+
+    #[gpui::test]
+    fn trashed_note_is_listed_and_restore_brings_it_back(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let store = sweetpad_core::store::Store::new(dir.path().to_path_buf());
+        let notes = cx.update(|cx| cx.new(|cx| Notes::load(cx)));
+        let id = note_with_text(&notes, &store, "Keep me", cx);
+        notes.update(cx, |n, cx| {
+            assert!(n.rename(&id, "Groceries", cx));
+            n.delete(&id, cx);
+            let trash = n.trashed(cx);
+            assert_eq!(trash.len(), 1);
+            assert_eq!(trash[0].meta.label(), Some("Groceries"));
+            // Restored before the move to trash/ even ran.
+            assert!(n.restore(&id, cx));
+            assert!(n.trashed(cx).is_empty());
+            assert_eq!(n.get(&id).unwrap().label(), Some("Groceries"));
+            n.flush(cx);
+        });
+        test_support::flush(cx);
+        assert_eq!(
+            std::fs::read_to_string(store.plain_path(&id)).unwrap(),
+            "Keep me"
+        );
+        assert_eq!(std::fs::read_dir(store.trash_dir()).unwrap().count(), 0);
+        let on_disk = store.load_index();
+        assert!(on_disk.get(&id).is_some() && on_disk.trash.is_empty());
+    }
+
+    #[gpui::test]
+    fn delete_forever_and_empty_trash_wipe_the_files(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let store = sweetpad_core::store::Store::new(dir.path().to_path_buf());
+        let notes = cx.update(|cx| cx.new(|cx| Notes::load(cx)));
+        let [a, b, c] = ["a", "b", "c"].map(|t| note_with_text(&notes, &store, t, cx));
+        notes.update(cx, |n, cx| {
+            for id in [&a, &b, &c] {
+                n.delete(id, cx);
+            }
+        });
+        test_support::flush(cx);
+        assert_eq!(std::fs::read_dir(store.trash_dir()).unwrap().count(), 3);
+
+        notes.update(cx, |n, cx| {
+            n.delete_forever(&a, cx);
+            assert_eq!(n.trashed(cx).len(), 2);
+            assert!(n.get(&a).is_none());
+        });
+        test_support::flush(cx);
+        assert_eq!(std::fs::read_dir(store.trash_dir()).unwrap().count(), 2);
+
+        notes.update(cx, |n, cx| {
+            n.empty_trash(cx);
+            assert!(n.trashed(cx).is_empty());
+            n.flush(cx);
+        });
+        test_support::flush(cx);
+        assert_eq!(std::fs::read_dir(store.trash_dir()).unwrap().count(), 0);
+        assert!(store.load_index().trash.is_empty());
+    }
+
+    #[gpui::test]
+    fn expired_trash_is_hidden(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let store = sweetpad_core::store::Store::new(dir.path().to_path_buf());
+        let notes = cx.update(|cx| cx.new(|cx| Notes::load(cx)));
+        let id = note_with_text(&notes, &store, "old", cx);
+        notes.update(cx, |n, cx| n.delete(&id, cx));
+        // This test's own clock: the shared one would move every other test's too.
+        fn month_later() -> i64 {
+            test_support::START_MS + sweetpad_core::store::TRASH_RETENTION_MS + 60_000
+        }
+        let deleted_at = notes.read_with(cx, |n, _| n.index().trash[0].deleted_at);
+        assert!(month_later() - deleted_at > sweetpad_core::store::TRASH_RETENTION_MS);
+        cx.update(|cx| cx.global_mut::<crate::app_state::AppState>().now_ms = month_later);
+        notes.update(cx, |n, cx| assert!(n.trashed(cx).is_empty()));
+    }
+
+    #[gpui::test]
+    fn rename_sets_clears_and_survives_edits(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let notes = cx.update(|cx| cx.new(|cx| Notes::load(cx)));
+        let id = notes.update(cx, |n, cx| n.create(cx));
+        notes.update(cx, |n, cx| {
+            assert!(n.rename(&id, "  Plans  ", cx));
+            assert_eq!(n.get(&id).unwrap().name.as_deref(), Some("Plans"));
+            n.touch(&id, Some("first line".into()), cx);
+            assert_eq!(
+                n.get(&id).unwrap().label(),
+                Some("Plans"),
+                "edits keep the name"
+            );
+            assert!(n.rename(&id, "   ", cx));
+            assert_eq!(n.get(&id).unwrap().label(), Some("first line"));
+        });
+    }
+
+    #[gpui::test]
+    fn a_protected_note_cant_be_renamed(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let notes = cx.update(|cx| cx.new(|cx| Notes::load(cx)));
+        let id = notes.update(cx, |n, cx| n.create(cx));
+        notes.update(cx, |n, cx| {
+            n.update_meta(&id, cx, |m| m.protected = true);
+            assert!(!n.rename(&id, "Secret plans", cx));
+            assert_eq!(n.get(&id).unwrap().name, None);
+        });
     }
 }
