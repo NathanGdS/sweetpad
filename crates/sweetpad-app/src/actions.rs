@@ -76,3 +76,6 @@ actions!(
     protect,
     [ProtectNote, UnprotectNote, LockNote, ChangePassword]
 );
+
+actions!(update, [CheckForUpdates, InstallUpdate, DismissUpdate]);
+actions!(about, [ShowAbout]);

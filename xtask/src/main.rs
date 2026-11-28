@@ -16,7 +16,9 @@ use sweetpad_core::update::{
     PLATFORM_KEY, PlatformAsset, UpdateManifest, public_key_for, sha256_hex, sign_bytes,
 };
 
-const USAGE: &str = "usage: cargo run -p xtask -- <keygen --out <dir> | sign <file> | manifest --version <v> --repo <owner/name> --tag <tag> --setup <path> --signature <b64> --out <path>>";
+const USAGE: &str = "usage: cargo run -p xtask -- <keygen --out <dir> | sign <file> | manifest --version <v> --repo <owner/name> --tag <tag> --setup <path> --signature <b64> --out <path> | icon [--out <path>]> ";
+
+const ICON_SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -54,6 +56,18 @@ fn run(args: &[String]) -> Result<()> {
 ",
             )
             .with_context(|| format!("writing {}", out.display()))?;
+            println!("wrote {}", out.display());
+            Ok(())
+        }
+        "icon" => {
+            let out = flag(rest, "--out")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("assets/sweetpad.ico"));
+            if let Some(parent) = out.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&out, generate_ico()?)
+                .with_context(|| format!("writing {}", out.display()))?;
             println!("wrote {}", out.display());
             Ok(())
         }
@@ -179,6 +193,90 @@ fn rust_array(bytes: &[u8]) -> String {
     format!("[{}]", parts.join(", "))
 }
 
+/// Renders the SweetPad multi-resolution `.ico` file (Dracula purple `#bd93f9` rounded
+/// square with three white text lines).
+fn generate_ico() -> Result<Vec<u8>> {
+    let mut images = Vec::with_capacity(ICON_SIZES.len());
+    for &size in &ICON_SIZES {
+        images.push((size, render_icon_png(size)?));
+    }
+    let count = images.len() as u16;
+    let mut out = Vec::new();
+    // ICONDIR header: reserved (0), type (1 = icon), count.
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    let mut offset = 6 + (images.len() as u32) * 16;
+    for (size, png) in &images {
+        let dim = if *size >= 256 { 0u8 } else { *size as u8 };
+        out.push(dim); // width
+        out.push(dim); // height
+        out.push(0); // color count
+        out.push(0); // reserved
+        out.extend_from_slice(&1u16.to_le_bytes()); // color planes
+        out.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+        out.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += png.len() as u32;
+    }
+    for (_, png) in images {
+        out.extend_from_slice(&png);
+    }
+    Ok(out)
+}
+
+fn render_icon_png(size: u32) -> Result<Vec<u8>> {
+    use tiny_skia::{Color, FillRule, Paint, Pixmap, Transform};
+    let mut pixmap = Pixmap::new(size, size).ok_or_else(|| anyhow!("invalid icon size"))?;
+    let s = size as f32;
+    let mut bg = Paint::default();
+    bg.set_color(Color::from_rgba8(0xbd, 0x93, 0xf9, 0xff));
+    bg.anti_alias = true;
+    let pad = (s * 0.06).floor();
+    let bg_path = rounded_rect(pad, pad, s - 2.0 * pad, s - 2.0 * pad, s * 0.22)
+        .ok_or_else(|| anyhow!("failed to build background path"))?;
+    pixmap.fill_path(
+        &bg_path,
+        &bg,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+
+    let mut fg = Paint::default();
+    fg.set_color(Color::from_rgba8(0xff, 0xff, 0xff, 0xff));
+    fg.anti_alias = true;
+    let x = s * 0.23;
+    let h = (s * 0.09).max(1.5);
+    let r = h * 0.5;
+    for (y_frac, w_frac) in [(0.30, 0.54), (0.46, 0.54), (0.62, 0.36)] {
+        if let Some(line) = rounded_rect(x, s * y_frac, s * w_frac, h, r) {
+            pixmap.fill_path(&line, &fg, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+    pixmap
+        .encode_png()
+        .map_err(|e| anyhow!("encoding icon png: {e}"))
+}
+
+fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    use tiny_skia::PathBuilder;
+    let r = r.min(w * 0.5).min(h * 0.5);
+    let k = 0.552_284_8 * r;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,5 +361,34 @@ mod tests {
     #[test]
     fn rust_array_literal() {
         assert_eq!(rust_array(&[1, 255]), "[0x01, 0xff]");
+    }
+
+    #[test]
+    fn icon_has_all_sizes() {
+        let ico = generate_ico().unwrap();
+        assert_eq!(&ico[0..4], &[0, 0, 1, 0]);
+        let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+        assert_eq!(count, ICON_SIZES.len());
+        let mut sizes = Vec::new();
+        for i in 0..count {
+            let entry = &ico[6 + i * 16..6 + (i + 1) * 16];
+            let w = if entry[0] == 0 {
+                256
+            } else {
+                u32::from(entry[0])
+            };
+            let h = if entry[1] == 0 {
+                256
+            } else {
+                u32::from(entry[1])
+            };
+            assert_eq!(w, h);
+            let len = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+            let off = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+            assert_eq!(&ico[off..off + 8], b"\x89PNG\r\n\x1a\n");
+            assert!(off + len <= ico.len());
+            sizes.push(w);
+        }
+        assert_eq!(sizes, ICON_SIZES);
     }
 }
