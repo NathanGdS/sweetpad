@@ -7,6 +7,7 @@ use gpui::{
 };
 use sweetpad_core::index::NoteMeta;
 
+use super::icons;
 use super::workspace::Workspace;
 use crate::app_state::app_state;
 use crate::theme::{ActiveTheme, hsla};
@@ -81,27 +82,34 @@ pub fn render(recents: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .map(|(ix, meta)| {
                     let is_active = active.as_ref() == Some(&meta.id);
                     let id = meta.id.clone();
-                    let mut title = ws
+                    let title = ws
                         .unlocked_title(&meta.id, cx)
-                        .unwrap_or_else(|| row_title(&meta))
-                        .to_string();
-                    if meta.protected {
-                        title.push_str(" 🔒");
-                    }
+                        .unwrap_or_else(|| row_title(&meta));
+                    let protected = meta.protected;
                     div()
                         .id(ElementId::NamedInteger("recent".into(), ix as u64))
                         .debug_selector(move || format!("recent-{ix}"))
                         .w_full()
                         .h(px(ROW_HEIGHT))
+                        .relative()
                         .px(px(12.))
                         .flex()
                         .flex_col()
                         .justify_center()
+                        .gap(px(1.))
                         .cursor_pointer()
                         .when(is_active, |d| {
-                            d.bg(hsla(c.tab_active_background))
-                                .border_l_2()
-                                .border_color(hsla(c.accent))
+                            // Indicator drawn over the row so the text stays aligned.
+                            d.bg(hsla(c.tab_active_background)).child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(8.))
+                                    .bottom(px(8.))
+                                    .w(px(3.))
+                                    .rounded_r(px(2.))
+                                    .bg(hsla(c.accent)),
+                            )
                         })
                         .hover(|s| s.bg(hsla(c.tab_active_background)))
                         .on_click(
@@ -109,11 +117,22 @@ pub fn render(recents: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
                         )
                         .child(
                             div()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .min_w_0()
                                 .text_color(hsla(c.foreground))
-                                .child(title),
+                                .when(protected, |d| {
+                                    d.child(icons::icon(icons::LOCK, 11.).text_color(hsla(c.muted)))
+                                })
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(title),
+                                ),
                         )
                         .child(
                             div()
@@ -126,10 +145,27 @@ pub fn render(recents: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
         }),
     )
     .size_full();
-    frame(list, &c)
+    if recents == 0 {
+        return frame(
+            div()
+                .debug_selector(|| "sidebar-empty".into())
+                .px(px(12.))
+                .pt(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .text_size(px(12.))
+                .text_color(hsla(c.muted))
+                .child("No notes yet")
+                .child("Press Ctrl+N to start one.")
+                .into_any_element(),
+            &c,
+        );
+    }
+    frame(list.into_any_element(), &c)
 }
 
-fn frame(content: impl IntoElement, c: &sweetpad_core::theme::ThemeColors) -> gpui::Div {
+fn frame(content: gpui::AnyElement, c: &sweetpad_core::theme::ThemeColors) -> gpui::Div {
     div()
         .flex()
         .flex_col()
@@ -142,11 +178,12 @@ fn frame(content: impl IntoElement, c: &sweetpad_core::theme::ThemeColors) -> gp
         .child(
             div()
                 .px(px(12.))
-                .pt(px(10.))
+                .pt(px(12.))
                 .pb(px(6.))
                 .text_size(px(11.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(hsla(c.muted))
-                .child("Recent"),
+                .child("Recent notes"),
         )
         .child(div().flex_1().min_h_0().child(content))
 }

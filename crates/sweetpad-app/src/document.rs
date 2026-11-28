@@ -82,6 +82,7 @@ impl Document {
         let unlock_input = cx.new(|cx| {
             let mut e = Editor::new(EditorMode::Password, "", cx);
             e.set_style(style, cx);
+            e.set_placeholder("Password", cx);
             e
         });
         let unlock_subscription = cx.subscribe(&unlock_input, |doc, _, event, cx| match event {

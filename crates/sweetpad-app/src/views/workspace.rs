@@ -543,141 +543,90 @@ impl Workspace {
             None
         };
         let mut items = vec![
-            MenuItem {
-                id: "new-note".into(),
-                label: "New note".into(),
-                shortcut: Some("Ctrl+N"),
-                action: Box::new(NewNote),
-                disabled: None,
-            },
-            MenuItem {
-                id: "open-file".into(),
-                label: "Open\u{2026}".into(),
-                shortcut: Some("Ctrl+O"),
-                action: Box::new(OpenFile),
-                disabled: None,
-            },
-            MenuItem {
-                id: "save".into(),
-                label: "Save".into(),
-                shortcut: Some("Ctrl+S"),
-                action: Box::new(Save),
-                disabled: save_disabled.clone(),
-            },
-            MenuItem {
-                id: "save-as".into(),
-                label: "Save As\u{2026}".into(),
-                shortcut: Some("Ctrl+Shift+S"),
-                action: Box::new(SaveAs),
-                disabled: save_disabled,
-            },
+            MenuItem::new("new-note", "New note", NewNote).shortcut("Ctrl+N"),
+            MenuItem::new("open-file", "Open\u{2026}", OpenFile).shortcut("Ctrl+O"),
+            MenuItem::new("save", "Save", Save)
+                .shortcut("Ctrl+S")
+                .disabled(save_disabled.clone()),
+            MenuItem::new("save-as", "Save as\u{2026}", SaveAs)
+                .shortcut("Ctrl+Shift+S")
+                .disabled(save_disabled),
+            MenuItem::new("find", "Find in note\u{2026}", OpenFind)
+                .shortcut("Ctrl+F")
+                .disabled(no_note.clone())
+                .section(),
+            MenuItem::new("go-to-note", "Go to note\u{2026}", QuickSwitch).shortcut("Ctrl+P"),
         ];
+        let mut protection = Vec::new();
         if !is_protected {
-            items.push(MenuItem {
-                id: "protect-note".into(),
-                label: "Protect note\u{2026}".into(),
-                shortcut: None,
-                action: Box::new(ProtectNote),
-                disabled: no_note.clone(),
-            });
+            protection.push(
+                MenuItem::new("protect-note", "Protect note\u{2026}", ProtectNote)
+                    .disabled(no_note.clone()),
+            );
         } else {
             if !is_locked {
-                items.push(MenuItem {
-                    id: "lock-note".into(),
-                    label: "Lock note".into(),
-                    shortcut: None,
-                    action: Box::new(LockNote),
-                    disabled: None,
-                });
+                protection.push(MenuItem::new("lock-note", "Lock note", LockNote));
             }
-            items.push(MenuItem {
-                id: "change-password".into(),
-                label: "Change password\u{2026}".into(),
-                shortcut: None,
-                action: Box::new(ChangePassword),
-                disabled: None,
-            });
-            items.push(MenuItem {
-                id: "unprotect-note".into(),
-                label: "Remove protection\u{2026}".into(),
-                shortcut: None,
-                action: Box::new(UnprotectNote),
-                disabled: None,
-            });
+            protection.push(MenuItem::new(
+                "change-password",
+                "Change password\u{2026}",
+                ChangePassword,
+            ));
+            protection.push(MenuItem::new(
+                "unprotect-note",
+                "Remove protection\u{2026}",
+                UnprotectNote,
+            ));
         }
-        items.push(MenuItem {
-            id: "word-wrap".into(),
-            label: wrap_label.into(),
-            shortcut: Some("Alt+Z"),
-            action: Box::new(ToggleWordWrap),
-            disabled: None,
-        });
+        protection[0].section_start = true;
+        items.extend(protection);
+        items.push(
+            MenuItem::new("word-wrap", wrap_label, ToggleWordWrap)
+                .shortcut("Alt+Z")
+                .section(),
+        );
         let active_theme = cx.theme().id.clone();
-        for theme in cx.global::<crate::theme::ThemeRegistry>().all() {
-            let checked = if theme.id == active_theme {
-                " \u{2713}"
-            } else {
-                ""
-            };
-            items.push(MenuItem {
-                id: format!("theme-{}", theme.id).into(),
-                label: format!("Theme: {}{checked}", theme.name).into(),
-                shortcut: None,
-                action: Box::new(SelectTheme {
+        for (ix, theme) in cx
+            .global::<crate::theme::ThemeRegistry>()
+            .all()
+            .into_iter()
+            .enumerate()
+        {
+            let item = MenuItem::new(
+                format!("theme-{}", theme.id),
+                format!("{} theme", theme.name),
+                SelectTheme {
                     id: theme.id.clone(),
-                }),
-                disabled: None,
-            });
+                },
+            )
+            .checked(theme.id == active_theme);
+            items.push(if ix == 0 { item.section() } else { item });
         }
-        items.push(MenuItem {
-            id: "reload-plugins".into(),
-            label: "Reload plugins".into(),
-            shortcut: None,
-            action: Box::new(ReloadPlugins),
-            disabled: None,
-        });
-        items.push(MenuItem {
-            id: "open-plugins-folder".into(),
-            label: "Open plugins folder".into(),
-            shortcut: None,
-            action: Box::new(OpenPluginsFolder),
-            disabled: None,
-        });
+        items.push(MenuItem::new("reload-plugins", "Reload plugins", ReloadPlugins).section());
+        items.push(MenuItem::new(
+            "open-plugins-folder",
+            "Open plugins folder",
+            OpenPluginsFolder,
+        ));
         for (ix, err) in cx
             .global::<crate::theme::ThemeRegistry>()
             .errors()
             .iter()
             .enumerate()
         {
-            items.push(MenuItem {
-                id: format!("plugin-error-{ix}").into(),
-                label: "Plugin error".into(),
-                shortcut: None,
-                action: Box::new(gpui::NoAction),
-                disabled: Some(crate::theme::format_plugin_error(err).into()),
-            });
+            items.push(
+                MenuItem::new(format!("plugin-error-{ix}"), "Plugin error", gpui::NoAction)
+                    .disabled(Some(crate::theme::format_plugin_error(err).into())),
+            );
         }
-        items.push(MenuItem {
-            id: "check-updates".into(),
-            label: "Check for updates".into(),
-            shortcut: None,
-            action: Box::new(CheckForUpdates),
-            disabled: None,
-        });
-        items.push(MenuItem {
-            id: "about".into(),
-            label: "About".into(),
-            shortcut: None,
-            action: Box::new(ShowAbout),
-            disabled: None,
-        });
-        items.push(MenuItem {
-            id: "delete-note".into(),
-            label: "Delete note".into(),
-            shortcut: None,
-            action: Box::new(DeleteNote),
-            disabled: no_note,
-        });
+        items.push(MenuItem::new("check-updates", "Check for updates", CheckForUpdates).section());
+        items.push(MenuItem::new("about", "About SweetPad", ShowAbout));
+        items.push(
+            MenuItem::new("delete-note", "Delete note", DeleteNote)
+                .disabled(no_note)
+                .danger()
+                .section(),
+        );
         items
     }
 
@@ -946,6 +895,24 @@ impl Workspace {
         state.settings.theme = Some(applied);
         state.save_settings();
         cx.notify();
+    }
+
+    /// Switches to the theme after the active one (wrapping around).
+    pub fn cycle_theme(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = cx
+            .global::<crate::theme::ThemeRegistry>()
+            .all()
+            .into_iter()
+            .map(|t| t.id.clone())
+            .collect();
+        let current = cx.theme().id.clone();
+        let next = ids
+            .iter()
+            .position(|id| *id == current)
+            .map_or(0, |ix| (ix + 1) % ids.len());
+        if let Some(id) = ids.get(next) {
+            self.select_theme(&id.clone(), cx);
+        }
     }
 
     fn on_select_theme(&mut self, action: &SelectTheme, _: &mut Window, cx: &mut Context<Self>) {
@@ -1390,6 +1357,7 @@ impl Workspace {
                 window,
                 cx,
             )
+            .info()
         });
         let sub = cx.subscribe_in(&dialog, window, |ws, _, _, window, cx| {
             ws.dialog = None;
@@ -1773,26 +1741,51 @@ impl Workspace {
                     .pr(px(8.))
                     .py(px(10.))
                     .child(doc.read(cx).editor.clone()),
-                None => d
-                    .items_center()
-                    .justify_center()
-                    .gap(px(10.))
-                    .text_color(hsla(c.muted))
-                    .child("No open notes")
-                    .child(
+                None => {
+                    let hint = |keys: &'static str, what: &'static str| {
                         div()
-                            .id("empty-new-note")
-                            .px(px(12.))
-                            .py(px(6.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(hsla(c.border))
-                            .text_color(hsla(c.foreground))
-                            .hover(|s| s.bg(hsla(c.tab_inactive_background)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|ws, _, window, cx| ws.new_note(window, cx)))
-                            .child("New note"),
-                    ),
+                            .flex()
+                            .justify_between()
+                            .gap(px(24.))
+                            .child(div().child(what))
+                            .child(div().text_color(hsla(c.foreground)).child(keys))
+                    };
+                    d.items_center()
+                        .justify_center()
+                        .gap(px(14.))
+                        .text_color(hsla(c.muted))
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .text_color(hsla(c.foreground))
+                                .child("No open notes"),
+                        )
+                        .child(
+                            div()
+                                .id("empty-new-note")
+                                .debug_selector(|| "empty-new-note".into())
+                                .px(px(14.))
+                                .py(px(6.))
+                                .rounded(px(4.))
+                                .bg(hsla(c.accent))
+                                .text_color(hsla(c.background))
+                                .hover(|s| s.opacity(0.9))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|ws, _, window, cx| ws.new_note(window, cx)))
+                                .child("New note"),
+                        )
+                        .child(
+                            div()
+                                .w(px(220.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .text_size(px(12.))
+                                .child(hint("Ctrl+N", "New note"))
+                                .child(hint("Ctrl+O", "Open a file"))
+                                .child(hint("Ctrl+P", "Go to note")),
+                        )
+                }
             })
     }
 }
@@ -1909,6 +1902,7 @@ impl Render for Workspace {
                             .justify_center()
                             .items_start()
                             .pt(px(64.))
+                            .bg(gpui::black().opacity(0.12))
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(|ws, _, window, cx| {
@@ -1932,7 +1926,7 @@ impl Render for Workspace {
                         .child(
                             div()
                                 .absolute()
-                                .top(px(tab_bar::TAB_BAR_HEIGHT))
+                                .top(px(super::menu::TOP_OFFSET))
                                 .right(px(4.))
                                 .child(menu),
                         ),
