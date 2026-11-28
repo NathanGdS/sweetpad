@@ -9,7 +9,7 @@ use gpui::{
 use sweetpad_core::ids::NoteId;
 use sweetpad_core::index::NoteMeta;
 
-use super::{sidebar, ui_input_style};
+use super::{icons, sidebar, ui_input_style};
 use crate::app_state::app_state;
 use crate::editor::{Editor, EditorEvent, EditorMode};
 use crate::theme::{ActiveTheme, hsla};
@@ -62,6 +62,7 @@ impl QuickSwitcher {
         let query = cx.new(|cx| {
             let mut editor = Editor::new(EditorMode::SingleLine, "", cx);
             editor.set_style(style, cx);
+            editor.set_placeholder("Search notes", cx);
             editor
         });
         let subscription = cx.subscribe(&query, |this, _, event, cx| match event {
@@ -130,10 +131,8 @@ impl Render for QuickSwitcher {
                     .map(|(ix, meta)| {
                         let selected = ix == this.selected;
                         let id = meta.id.clone();
-                        let mut title = sidebar::row_title(&meta).to_string();
-                        if meta.protected {
-                            title.push_str(" 🔒");
-                        }
+                        let title = sidebar::row_title(&meta);
+                        let protected = meta.protected;
                         div()
                             .id(ElementId::NamedInteger("switcher-row".into(), ix as u64))
                             .debug_selector(move || format!("switcher-{ix}"))
@@ -152,11 +151,23 @@ impl Render for QuickSwitcher {
                             }))
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(title),
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(title),
+                                    )
+                                    .when(protected, |d| {
+                                        d.child(
+                                            icons::icon(icons::LOCK, 11.).text_color(hsla(c.muted)),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -190,16 +201,21 @@ impl Render for QuickSwitcher {
             .overflow_hidden()
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
                     .px(px(12.))
                     .py(px(9.))
                     .border_b_1()
                     .border_color(hsla(c.border))
-                    .child(self.query.clone()),
+                    .child(icons::icon(icons::SEARCH, 12.).text_color(hsla(c.muted)))
+                    .child(div().flex_1().min_w_0().child(self.query.clone())),
             )
             .child(list)
             .when(rows == 0, |d| {
                 d.child(
                     div()
+                        .debug_selector(|| "switcher-empty".into())
                         .px(px(12.))
                         .py(px(10.))
                         .text_color(hsla(c.muted))

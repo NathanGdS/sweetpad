@@ -2,17 +2,20 @@
 
 use gpui::{
     Action, Context, ElementId, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    actions, div, prelude::FluentBuilder, px,
+    IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Window, actions, div, prelude::FluentBuilder, px,
 };
 
+use super::icons;
 use crate::actions::{Cancel, Confirm};
 use crate::theme::{ActiveTheme, hsla};
 
 actions!(menu, [SelectNext, SelectPrev]);
 
 pub const MENU_CONTEXT: &str = "Menu";
-const WIDTH: f32 = 240.;
+const WIDTH: f32 = 260.;
+/// Where the workspace places the menu: just under the tab bar.
+pub const TOP_OFFSET: f32 = super::tab_bar::TAB_BAR_HEIGHT;
 
 pub struct MenuItem {
     /// Stable id, used for the row's element id.
@@ -22,6 +25,56 @@ pub struct MenuItem {
     pub action: Box<dyn Action>,
     /// `Some(why)` greys the row out and shows `why`.
     pub disabled: Option<SharedString>,
+    /// Drawn in the danger color (destructive action).
+    pub danger: bool,
+    /// Shows a check mark (the active choice of a group).
+    pub checked: bool,
+    /// Starts a new section: a separator line is drawn above it.
+    pub section_start: bool,
+}
+
+impl MenuItem {
+    pub fn new(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        action: impl Action,
+    ) -> MenuItem {
+        MenuItem {
+            id: id.into(),
+            label: label.into(),
+            shortcut: None,
+            action: Box::new(action),
+            disabled: None,
+            danger: false,
+            checked: false,
+            section_start: false,
+        }
+    }
+
+    pub fn shortcut(mut self, keys: &'static str) -> Self {
+        self.shortcut = Some(keys);
+        self
+    }
+
+    pub fn disabled(mut self, why: Option<SharedString>) -> Self {
+        self.disabled = why;
+        self
+    }
+
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+
+    pub fn checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+
+    pub fn section(mut self) -> Self {
+        self.section_start = true;
+        self
+    }
 }
 
 pub enum MenuEvent {
@@ -33,6 +86,7 @@ pub struct Menu {
     focus_handle: FocusHandle,
     items: Vec<MenuItem>,
     selected: Option<usize>,
+    scroll: ScrollHandle,
 }
 
 impl EventEmitter<MenuEvent> for Menu {}
@@ -52,7 +106,17 @@ impl Menu {
             focus_handle,
             items,
             selected,
+            scroll: ScrollHandle::new(),
         }
+    }
+
+    /// Child index of row `ix` in the panel (separators are children too).
+    fn child_index(&self, ix: usize) -> usize {
+        let separators = self.items[1..=ix.min(self.items.len().saturating_sub(1))]
+            .iter()
+            .filter(|i| i.section_start)
+            .count();
+        ix + separators
     }
 
     fn pick(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -77,6 +141,9 @@ impl Menu {
             (Some(p), false) => enabled.get(p.saturating_sub(1)),
         };
         self.selected = next.copied();
+        if let Some(ix) = self.selected {
+            self.scroll.scroll_to_item(self.child_index(ix));
+        }
         cx.notify();
     }
 
@@ -100,48 +167,98 @@ impl Menu {
 }
 
 impl Render for Menu {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Room below the tab bar, keeping a small gap above the window edge.
+        let max_height = (window.viewport_size().height - px(TOP_OFFSET + 8.)).max(px(120.));
         let c = cx.theme().colors.clone();
-        let rows = self.items.iter().enumerate().map(|(ix, item)| {
+        let mut separators = 0;
+        let mut rows = Vec::with_capacity(self.items.len() * 2);
+        for (ix, item) in self.items.iter().enumerate() {
+            if item.section_start && ix > 0 {
+                separators += 1;
+                let n = separators;
+                rows.push(
+                    div()
+                        .debug_selector(move || format!("menu-separator-{n}"))
+                        .my(px(4.))
+                        .h(px(1.))
+                        .bg(hsla(c.border))
+                        .into_any_element(),
+                );
+            }
             let enabled = item.disabled.is_none();
             let selected = self.selected == Some(ix);
             let id = item.id.clone();
             let selector_id = id.clone();
-            div()
-                .id(ElementId::Name(format!("menu-item-{id}").into()))
-                .debug_selector(move || format!("menu-item-{selector_id}"))
-                .px(px(12.))
-                .py(px(6.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(16.))
-                .text_color(hsla(if enabled { c.foreground } else { c.muted }))
-                .when(enabled, |d| {
-                    d.cursor_pointer()
-                        .hover(|s| s.bg(hsla(c.tab_inactive_background)))
-                })
-                .when(selected, |d| d.bg(hsla(c.tab_inactive_background)))
-                .on_click(cx.listener(move |menu, _, _, cx| menu.pick(ix, cx)))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(item.label.clone())
-                        .when_some(item.disabled.clone(), |d, why| {
-                            d.child(div().text_size(px(11.)).child(why))
-                        }),
-                )
-                .when_some(item.shortcut, |d, keys| {
-                    d.child(
+            let label_color = if !enabled {
+                c.muted
+            } else if item.danger {
+                c.danger
+            } else {
+                c.foreground
+            };
+            let label_id = id.clone();
+            let check_id = id.clone();
+            rows.push(
+                div()
+                    .id(ElementId::Name(format!("menu-item-{id}").into()))
+                    .debug_selector(move || format!("menu-item-{selector_id}"))
+                    .mx(px(4.))
+                    .pl(px(6.))
+                    .pr(px(10.))
+                    .py(px(5.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_color(hsla(label_color))
+                    .when(enabled, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(hsla(c.tab_inactive_background)))
+                    })
+                    .when(selected, |d| d.bg(hsla(c.tab_inactive_background)))
+                    .on_click(cx.listener(move |menu, _, _, cx| menu.pick(ix, cx)))
+                    .child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(hsla(c.muted))
-                            .child(keys),
+                            .w(px(14.))
+                            .flex_none()
+                            .text_color(hsla(c.accent))
+                            .when(item.checked, |d| {
+                                d.child(
+                                    icons::icon(icons::CHECK, 11.)
+                                        .debug_selector(move || format!("menu-checked-{check_id}")),
+                                )
+                            }),
                     )
-                })
-        });
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .when(item.danger, |d| {
+                                d.debug_selector(move || format!("menu-danger-{label_id}"))
+                            })
+                            .child(item.label.clone())
+                            .when_some(item.disabled.clone(), |d, why| {
+                                d.child(div().text_size(px(11.)).child(why))
+                            }),
+                    )
+                    .when_some(item.shortcut, |d, keys| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.))
+                                .text_color(hsla(c.muted))
+                                .child(keys),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
         div()
+            .id("menu-panel")
+            .debug_selector(|| "menu-panel".into())
             .key_context(MENU_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::select_next))
@@ -150,6 +267,9 @@ impl Render for Menu {
             .on_action(cx.listener(Self::cancel))
             .occlude()
             .w(px(WIDTH))
+            .max_h(max_height)
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .py(px(4.))
             .flex()
             .flex_col()

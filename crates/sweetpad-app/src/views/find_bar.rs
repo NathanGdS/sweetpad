@@ -11,7 +11,7 @@ use gpui::{
     px,
 };
 
-use super::ui_input_style;
+use super::{icons, tooltip, ui_input_style};
 use crate::editor::{Editor, EditorEvent, EditorMode};
 use crate::theme::{ActiveTheme, hsla};
 
@@ -42,6 +42,7 @@ impl FindBar {
         let query = cx.new(|cx| {
             let mut editor = Editor::new(EditorMode::SingleLine, initial, cx);
             editor.set_style(style, cx);
+            editor.set_placeholder("Find in note", cx);
             editor
         });
         let subscription = cx.subscribe(&query, |_, _, event, cx| match event {
@@ -115,29 +116,29 @@ impl FindBar {
 impl Render for FindBar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.theme().colors.clone();
-        let button = |id: &'static str, label: &'static str| {
+        let button = |id: &'static str, glyph: &'static str| {
             div()
                 .id(id)
                 .debug_selector(move || id.to_string())
-                .px(px(6.))
-                .py(px(2.))
-                .rounded(px(3.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(24.))
+                .rounded(px(4.))
                 .text_color(hsla(c.muted))
-                .hover(|s| {
-                    s.text_color(hsla(c.foreground))
-                        .bg(hsla(c.tab_inactive_background))
-                })
+                .hover(|s| s.text_color(hsla(c.foreground)).bg(hsla(c.background)))
                 .cursor_pointer()
-                .child(label)
+                .child(icons::icon(glyph, 11.))
         };
+        let no_results = self.has_query && self.matches == 0;
         div()
             .key_context(FIND_BAR_CONTEXT)
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(8.))
+            .gap(px(4.))
             .px(px(12.))
-            .py(px(5.))
+            .py(px(6.))
             .border_b_1()
             .border_color(hsla(c.border))
             .bg(hsla(c.tab_inactive_background))
@@ -148,27 +149,32 @@ impl Render for FindBar {
                     .py(px(3.))
                     .rounded(px(4.))
                     .border_1()
-                    .border_color(hsla(c.accent))
+                    .border_color(hsla(if no_results { c.danger } else { c.accent }))
                     .bg(hsla(c.background))
                     .child(self.query.clone()),
             )
             .child(
                 div()
-                    .min_w(px(80.))
-                    .text_color(hsla(c.muted))
+                    .min_w(px(84.))
+                    .px(px(6.))
+                    .text_size(px(12.))
+                    .text_color(hsla(if no_results { c.danger } else { c.muted }))
                     .child(self.counter_text()),
             )
             .child(
-                button("find-prev", "↑")
+                button("find-prev", icons::UP)
+                    .tooltip(tooltip::text("Previous match (Shift+F3)"))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(FindPrev), cx)),
             )
             .child(
-                button("find-next", "↓")
+                button("find-next", icons::DOWN)
+                    .tooltip(tooltip::text("Next match (F3)"))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(FindNext), cx)),
             )
             .child(div().flex_1())
             .child(
-                button("find-close", "×")
+                button("find-close", icons::CLOSE)
+                    .tooltip(tooltip::text("Close (Esc)"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(FindBarEvent::Close))),
             )
     }

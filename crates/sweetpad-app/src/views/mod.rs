@@ -2,14 +2,19 @@
 
 pub mod dialog;
 pub mod find_bar;
+pub mod icons;
 pub mod menu;
 pub mod password_prompt;
 pub mod quick_switcher;
 pub mod sidebar;
 pub mod status_bar;
 pub mod tab_bar;
+pub mod tooltip;
 pub mod update_bar;
 pub mod workspace;
+
+#[cfg(test)]
+mod polish_tests;
 
 use gpui::{App, Pixels, px};
 

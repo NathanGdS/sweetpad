@@ -20,7 +20,7 @@ use sweetpad_core::selection::{Motion, Selection, move_selection};
 
 use crate::actions::*;
 use crate::keymap::EDITOR_CONTEXT;
-use element::EditorElement;
+use element::{CARET_WIDTH, EditorElement};
 use layout::LineLayouts;
 
 /// Spaces inserted by Tab.
@@ -93,6 +93,8 @@ pub struct Editor {
     highlights: Vec<Range<usize>>,
     /// The left button is down inside the editor (drag extends the selection).
     selecting: bool,
+    /// Hint shown while the text is empty (one-line fields).
+    placeholder: Option<SharedString>,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -121,6 +123,7 @@ impl Editor {
             autoscroll_pending: false,
             highlights: Vec::new(),
             selecting: false,
+            placeholder: None,
         }
     }
 
@@ -142,6 +145,11 @@ impl Editor {
         self.layouts.invalidate_all();
         self.scroll = Point::default();
         self.highlights.clear();
+        cx.notify();
+    }
+
+    pub fn set_placeholder(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.placeholder = Some(text.into());
         cx.notify();
     }
 
@@ -856,6 +864,29 @@ impl Render for Editor {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(EditorElement::new(cx.entity()))
+            .when_some(
+                self.placeholder
+                    .clone()
+                    .filter(|_| self.buffer.text().is_empty() && self.marked_range.is_none()),
+                |d, hint| {
+                    let selector = format!("placeholder-{hint}");
+                    d.child(
+                        div()
+                            .debug_selector(move || selector.clone())
+                            .absolute()
+                            .top_0()
+                            .left(px(CARET_WIDTH + 1.))
+                            .h(self.line_height())
+                            .flex()
+                            .items_center()
+                            .whitespace_nowrap()
+                            .font_family(self.style.font_family.clone())
+                            .text_size(self.style.font_size)
+                            .text_color(self.style.text.opacity(0.45))
+                            .child(hint),
+                    )
+                },
+            )
     }
 }
 

@@ -2,7 +2,8 @@
 
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
+    px,
 };
 
 use crate::actions::{Cancel, Confirm};
@@ -22,6 +23,8 @@ pub struct ConfirmDialog {
     pub confirm_label: SharedString,
     /// The confirm button is red (destructive action).
     pub danger: bool,
+    /// False for information-only dialogs: one button, Esc and Enter both close.
+    pub show_cancel: bool,
     focus_handle: FocusHandle,
 }
 
@@ -49,8 +52,15 @@ impl ConfirmDialog {
             message: message.into(),
             confirm_label: confirm_label.into(),
             danger,
+            show_cancel: true,
             focus_handle,
         }
+    }
+
+    /// An information dialog with a single button.
+    pub fn info(mut self) -> Self {
+        self.show_cancel = false;
+        self
     }
 
     fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
@@ -101,13 +111,17 @@ impl Render for ConfirmDialog {
                     .flex()
                     .justify_end()
                     .gap(px(8.))
-                    .child(
-                        button("dialog-cancel", "Cancel".into())
-                            .border_1()
-                            .border_color(hsla(c.border))
-                            .hover(|s| s.bg(hsla(c.tab_inactive_background)))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Cancelled))),
-                    )
+                    .when(self.show_cancel, |d| {
+                        d.child(
+                            button("dialog-cancel", "Cancel".into())
+                                .border_1()
+                                .border_color(hsla(c.border))
+                                .hover(|s| s.bg(hsla(c.tab_inactive_background)))
+                                .on_click(
+                                    cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Cancelled)),
+                                ),
+                        )
+                    })
                     .child(
                         button("dialog-confirm", self.confirm_label.clone())
                             .bg(hsla(confirm_color))

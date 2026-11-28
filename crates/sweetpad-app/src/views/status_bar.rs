@@ -1,8 +1,15 @@
 //! Bottom bar: caret position and size on the left, linked path and theme on the right.
 
 use gpui::{
-    App, IntoElement, ParentElement, SharedString, Styled, div, prelude::FluentBuilder, px,
+    Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
+use sweetpad_core::settings::DEFAULT_FONT_SIZE;
+
+use super::tooltip;
+use super::workspace::Workspace;
+use crate::actions::ZoomReset;
+use crate::app_state::app_state;
 
 use crate::theme::{ActiveTheme, hsla};
 
@@ -18,16 +25,39 @@ pub fn position_text(line: usize, col: usize, chars: usize) -> String {
     format!("Ln {}, Col {} · {} {}", line + 1, col + 1, chars, unit)
 }
 
-pub fn render(bar: StatusBar, cx: &App) -> impl IntoElement {
+/// Zoom as a percent of the default font size; None at 100%.
+pub fn zoom_label(font_size: f32) -> Option<String> {
+    let percent = (font_size / DEFAULT_FONT_SIZE * 100.).round() as i32;
+    (percent != 100).then(|| format!("{percent}%"))
+}
+
+pub fn render(bar: StatusBar, cx: &mut Context<Workspace>) -> impl IntoElement {
     let theme = cx.theme();
-    let c = &theme.colors;
+    let c = theme.colors.clone();
+    let theme_name = SharedString::from(theme.name.clone());
+    let zoom = zoom_label(app_state(cx).settings.font_size);
+    let link = |id: &'static str| {
+        div()
+            .id(id)
+            .debug_selector(move || id.to_string())
+            .flex_none()
+            .px(px(6.))
+            .py(px(1.))
+            .rounded(px(3.))
+            .cursor_pointer()
+            .hover(|s| {
+                s.text_color(hsla(c.foreground))
+                    .bg(hsla(c.tab_active_background))
+            })
+    };
     div()
         .flex()
         .flex_none()
         .items_center()
         .justify_between()
         .h(px(26.))
-        .px(px(12.))
+        .pl(px(12.))
+        .pr(px(6.))
         .gap(px(16.))
         .bg(hsla(c.status_bar_background))
         .border_t_1()
@@ -39,7 +69,7 @@ pub fn render(bar: StatusBar, cx: &App) -> impl IntoElement {
             div()
                 .flex()
                 .items_center()
-                .gap(px(16.))
+                .gap(px(10.))
                 .min_w_0()
                 .when_some(bar.notice, |d, notice| {
                     d.child(div().text_color(hsla(c.danger)).child(notice))
@@ -50,13 +80,25 @@ pub fn render(bar: StatusBar, cx: &App) -> impl IntoElement {
                             .min_w_0()
                             .overflow_hidden()
                             .text_ellipsis()
+                            .whitespace_nowrap()
                             .child(path),
                     )
                 })
+                .when_some(zoom, |d, zoom| {
+                    d.child(
+                        link("status-zoom")
+                            .tooltip(tooltip::text("Reset zoom (Ctrl+0)"))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(ZoomReset), cx)
+                            })
+                            .child(zoom),
+                    )
+                })
                 .child(
-                    div()
-                        .flex_none()
-                        .child(SharedString::from(theme.name.clone())),
+                    link("status-theme")
+                        .tooltip(tooltip::text("Switch theme"))
+                        .on_click(cx.listener(|ws, _, _, cx| ws.cycle_theme(cx)))
+                        .child(theme_name),
                 ),
         )
 }
