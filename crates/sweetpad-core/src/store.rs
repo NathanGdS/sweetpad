@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-pub use crate::index::{Index, NoteId, NoteMeta};
+pub use crate::index::{Index, NoteId, NoteMeta, TrashedNote};
 use crate::note::title_from_content;
 
 /// Trashed notes are deleted for good after 30 days.
@@ -103,11 +103,43 @@ impl Store {
             }
         };
         let before = index.clone();
+        self.sync_trash(&mut index);
         self.add_missing(&mut index);
         self.reconcile(&mut index);
         // A first run (nothing on disk yet) has nothing worth writing.
         let repaired = (rebuilt && !index.notes.is_empty()) || index != before;
         (index, repaired)
+    }
+
+    /// Makes the trash list match `trash/`: entries whose file is gone (purged) are
+    /// dropped, a note whose move to `trash/` never happened is put back, and files
+    /// trashed by older versions (no entry) are listed.
+    fn sync_trash(&self, index: &mut Index) {
+        for entry in std::mem::take(&mut index.trash) {
+            let id = entry.meta.id.clone();
+            if self.trashed_path(&entry).exists() {
+                index.trash.push(entry);
+            } else if (self.plain_path(&id).exists() || self.sealed_path(&id).exists())
+                && index.get(&id).is_none()
+            {
+                index.upsert(entry.meta);
+            }
+        }
+        let Ok(files) = fs::read_dir(self.trash_dir()) else {
+            return;
+        };
+        for file in files.flatten() {
+            let name = file.file_name();
+            let Some((id, deleted_at, ext)) = name.to_str().and_then(parse_trash_name) else {
+                continue;
+            };
+            let listed = index.trash.iter().any(|t| t.meta.id == id) || index.get(&id).is_some();
+            if !listed
+                && let Some(meta) = meta_from_parts(id, ext, &file.path(), file.metadata().ok())
+            {
+                index.trash.push(TrashedNote { meta, deleted_at });
+            }
+        }
     }
 
     /// Adds notes whose file is in `notes/` but not in the index (an index write that
@@ -180,6 +212,10 @@ impl Store {
                 meta.title = None;
             }
         }
+        // A protected note's name, like its title, must not stay on disk in plain text.
+        for meta in index.notes.iter_mut().filter(|m| m.protected) {
+            meta.name = None;
+        }
     }
 
     pub fn read_plain(&self, id: &NoteId) -> io::Result<String> {
@@ -195,6 +231,16 @@ impl Store {
     /// time survives copies and renames.
     pub fn trash_path(&self, id: &NoteId, ext: &str, now_ms: i64) -> PathBuf {
         self.trash_dir().join(format!("{id}.{now_ms}.{ext}"))
+    }
+
+    /// The file of a trashed note.
+    pub fn trashed_path(&self, entry: &TrashedNote) -> PathBuf {
+        let ext = if entry.meta.protected {
+            SEALED_EXT
+        } else {
+            PLAIN_EXT
+        };
+        self.trash_path(&entry.meta.id, ext, entry.deleted_at)
     }
 
     /// Permanently deletes trashed files older than [`TRASH_RETENTION_MS`]. Names that
@@ -224,18 +270,32 @@ impl Store {
 
 /// `<id>.<deleted_at_ms>.<ext>` → `deleted_at_ms`.
 fn trash_deleted_at(name: &str) -> Option<i64> {
+    parse_trash_name(name).map(|(_, deleted_at, _)| deleted_at)
+}
+
+/// `<id>.<deleted_at_ms>.<ext>` → its parts.
+fn parse_trash_name(name: &str) -> Option<(NoteId, i64, &str)> {
     let mut parts = name.split('.');
-    let id = parts.next()?;
+    let id = NoteId::parse(parts.next()?)?;
     let deleted_at = parts.next()?.parse().ok()?;
-    let _ext = parts.next()?;
-    (parts.next().is_none() && NoteId::parse(id).is_some()).then_some(deleted_at)
+    let ext = parts.next()?;
+    parts.next().is_none().then_some((id, deleted_at, ext))
 }
 
 /// Index entry for a file in `notes/` (None if its name isn't `<id>.txt` / `<id>.spad`).
 fn meta_from_file(path: &Path, metadata: Option<fs::Metadata>) -> Option<NoteMeta> {
     let stem = path.file_stem().and_then(|s| s.to_str())?;
     let ext = path.extension().and_then(|s| s.to_str())?;
-    let id = NoteId::parse(stem)?;
+    meta_from_parts(NoteId::parse(stem)?, ext, path, metadata)
+}
+
+/// Index entry for note `id` stored in `path` (None unless `ext` is `txt` or `spad`).
+fn meta_from_parts(
+    id: NoteId,
+    ext: &str,
+    path: &Path,
+    metadata: Option<fs::Metadata>,
+) -> Option<NoteMeta> {
     let updated = metadata
         .as_ref()
         .and_then(|m| m.modified().ok())
@@ -453,6 +513,113 @@ mod tests {
         crate::fsio::write_json(&store.index_path(), &loaded).unwrap();
         let (_, repaired) = store.load_index_repaired();
         assert!(!repaired, "a consistent index needs no write");
+    }
+
+    fn trashed(index: &Index, s: &str) -> Option<crate::index::TrashedNote> {
+        index.trash.iter().find(|t| t.meta.id == id(s)).cloned()
+    }
+
+    #[test]
+    fn trashed_path_follows_protection_and_deletion_time() {
+        let store = Store::new(PathBuf::from("root"));
+        let mut index = Index::default();
+        index.upsert(NoteMeta::new(id(A), 1, None));
+        let mut sealed = NoteMeta::new(id(B), 1, None);
+        sealed.protected = true;
+        index.upsert(sealed);
+        let a = index.trash_note(&id(A), 7).unwrap().clone();
+        let b = index.trash_note(&id(B), 8).unwrap().clone();
+        assert_eq!(store.trashed_path(&a), store.trash_path(&id(A), "txt", 7));
+        assert_eq!(store.trashed_path(&b), store.trash_path(&id(B), "spad", 8));
+    }
+
+    #[test]
+    fn load_keeps_trash_entries_whose_file_is_there() {
+        let (_dir, store) = store();
+        std::fs::create_dir_all(store.trash_dir()).unwrap();
+        let mut index = Index::default();
+        let mut m = NoteMeta::new(id(A), 1, Some("First line".into()));
+        m.name = Some("Named".into());
+        index.upsert(m);
+        let entry = index.trash_note(&id(A), 5).unwrap().clone();
+        std::fs::write(store.trashed_path(&entry), "First line").unwrap();
+        crate::fsio::write_json(&store.index_path(), &index).unwrap();
+
+        let (loaded, repaired) = store.load_index_repaired();
+        assert!(!repaired);
+        assert_eq!(
+            trashed(&loaded, A).unwrap().meta.name.as_deref(),
+            Some("Named")
+        );
+        assert!(loaded.get(&id(A)).is_none(), "not added back as a note");
+    }
+
+    #[test]
+    fn load_drops_trash_entries_whose_file_is_gone() {
+        let (_dir, store) = store();
+        let mut index = Index::default();
+        index.upsert(NoteMeta::new(id(A), 1, None));
+        index.trash_note(&id(A), 5);
+        crate::fsio::write_json(&store.index_path(), &index).unwrap();
+
+        let (loaded, repaired) = store.load_index_repaired();
+        assert!(repaired);
+        assert!(loaded.trash.is_empty(), "purged or deleted elsewhere");
+    }
+
+    #[test]
+    fn load_puts_back_a_note_whose_move_to_trash_never_happened() {
+        let (_dir, store) = store();
+        std::fs::write(store.plain_path(&id(A)), "Still here").unwrap();
+        let mut index = Index::default();
+        index.upsert(NoteMeta::new(id(A), 1, Some("Still here".into())));
+        index.trash_note(&id(A), 5);
+        crate::fsio::write_json(&store.index_path(), &index).unwrap();
+
+        let (loaded, repaired) = store.load_index_repaired();
+        assert!(repaired);
+        assert!(loaded.trash.is_empty());
+        assert_eq!(loaded.notes.len(), 1, "back once, not twice");
+        assert_eq!(
+            loaded.get(&id(A)).unwrap().title.as_deref(),
+            Some("Still here")
+        );
+    }
+
+    #[test]
+    fn load_lists_trash_files_from_older_versions() {
+        let (_dir, store) = store();
+        std::fs::create_dir_all(store.trash_dir()).unwrap();
+        std::fs::write(store.trash_path(&id(A), "txt", 40), "Old note\nbody").unwrap();
+        std::fs::write(store.trash_path(&id(B), "spad", 50), b"SPAD").unwrap();
+        std::fs::write(store.trash_dir().join("junk.txt"), "x").unwrap();
+        crate::fsio::write_json(&store.index_path(), &Index::default()).unwrap();
+
+        let (loaded, repaired) = store.load_index_repaired();
+        assert!(repaired);
+        let a = trashed(&loaded, A).unwrap();
+        assert_eq!(a.deleted_at, 40);
+        assert_eq!(a.meta.title.as_deref(), Some("Old note"));
+        let b = trashed(&loaded, B).unwrap();
+        assert!(b.meta.protected && b.meta.title.is_none());
+        assert_eq!(loaded.trash.len(), 2, "junk is ignored");
+        assert!(loaded.notes.is_empty());
+    }
+
+    #[test]
+    fn a_protected_note_never_keeps_a_name() {
+        let (_dir, store) = store();
+        std::fs::write(store.sealed_path(&id(A)), b"SPAD").unwrap();
+        let mut index = Index::default();
+        let mut m = NoteMeta::new(id(A), 1, None);
+        m.protected = true;
+        m.name = Some("Leaky".into());
+        index.upsert(m);
+        crate::fsio::write_json(&store.index_path(), &index).unwrap();
+
+        let (loaded, repaired) = store.load_index_repaired();
+        assert!(repaired);
+        assert_eq!(loaded.get(&id(A)).unwrap().name, None);
     }
 
     #[test]
