@@ -71,3 +71,8 @@ actions!(
 actions!(view, [ZoomIn, ZoomOut, ZoomReset, ToggleWordWrap]);
 
 actions!(file, [OpenFile, Save, SaveAs]);
+
+actions!(
+    protect,
+    [ProtectNote, UnprotectNote, LockNote, ChangePassword]
+);

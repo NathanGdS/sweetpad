@@ -3,6 +3,7 @@
 pub mod dialog;
 pub mod find_bar;
 pub mod menu;
+pub mod password_prompt;
 pub mod quick_switcher;
 pub mod sidebar;
 pub mod status_bar;

@@ -6,6 +6,7 @@ use crate::actions::*;
 use crate::views::dialog::DIALOG_CONTEXT;
 use crate::views::find_bar::{FIND_BAR_CONTEXT, FindNext, FindPrev, OpenFind};
 use crate::views::menu::{self, MENU_CONTEXT};
+use crate::views::password_prompt::{NextField, PASSWORD_PROMPT_CONTEXT};
 use crate::views::quick_switcher::{QUICK_SWITCHER_CONTEXT, SelectNext, SelectPrev};
 
 /// Key context of the editor element.
@@ -24,6 +25,8 @@ pub fn bindings() -> Vec<KeyBinding> {
     let d = Some(DIALOG_CONTEXT);
     let find_query = format!("{FIND_BAR_CONTEXT} > {EDITOR_CONTEXT}");
     let f = Some(find_query.as_str());
+    let pw_query = format!("{PASSWORD_PROMPT_CONTEXT} > {EDITOR_CONTEXT}");
+    let p = Some(pw_query.as_str());
     vec![
         KeyBinding::new("left", MoveLeft, e),
         KeyBinding::new("right", MoveRight, e),
@@ -95,5 +98,6 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-enter", FindPrev, f),
         KeyBinding::new("enter", Confirm, d),
         KeyBinding::new("escape", Cancel, d),
+        KeyBinding::new("tab", NextField, p),
     ]
 }
