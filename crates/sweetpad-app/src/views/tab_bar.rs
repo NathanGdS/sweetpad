@@ -52,6 +52,7 @@ pub fn render(tabs: Vec<TabInfo>, active: usize, cx: &mut Context<Workspace>) ->
         // in the same place until hovered.
         let close = div()
             .id(ElementId::NamedInteger("close-tab".into(), ix as u64))
+            .debug_selector(move || format!("close-tab-{ix}"))
             .absolute()
             .inset_0()
             .flex()
@@ -83,6 +84,7 @@ pub fn render(tabs: Vec<TabInfo>, active: usize, cx: &mut Context<Workspace>) ->
             .child("\u{25CF}");
         div()
             .id(ElementId::NamedInteger("tab".into(), ix as u64))
+            .debug_selector(move || format!("tab-{ix}"))
             .group(group.clone())
             .flex()
             .flex_none()
@@ -108,6 +110,12 @@ pub fn render(tabs: Vec<TabInfo>, active: usize, cx: &mut Context<Workspace>) ->
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |ws, _, window, cx| ws.close_tab(ix, window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |ws, event: &gpui::MouseDownEvent, window, cx| {
+                    ws.open_tab_menu(ix, event.position, window, cx)
+                }),
             )
             .when(tab.protected, |d| {
                 d.child(icons::icon(icons::LOCK, 11.).text_color(hsla(c.muted)))

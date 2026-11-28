@@ -14,14 +14,17 @@ use super::find_bar::{FindBar, FindBarEvent, FindNext, FindPrev, OpenFind};
 use super::menu::{Menu, MenuEvent, MenuItem};
 use super::password_prompt::{PasswordPrompt, PasswordPromptEvent, PromptKind};
 use super::quick_switcher::{QuickSwitcher, QuickSwitcherEvent};
+use super::rename_prompt::{RenamePrompt, RenamePromptEvent};
+use super::sidebar::SidebarView;
 use super::{
     UI_FONT, UI_TEXT_SIZE, editor_style, sidebar, status_bar, tab_bar, ui_input_style, update_bar,
 };
 use crate::actions::{
-    ChangePassword, CheckForUpdates, CloseTab, DeleteNote, DismissUpdate, InstallUpdate, LockNote,
-    NewNote, NextTab, OpenFile, OpenPluginsFolder, PrevTab, ProtectNote, QuickSwitch,
-    ReloadPlugins, Save, SaveAs, SelectTheme, ShowAbout, ToggleMenu, ToggleSidebar, ToggleWordWrap,
-    UnprotectNote, ZoomIn, ZoomOut, ZoomReset,
+    ChangePassword, CheckForUpdates, CloseTab, DeleteNote, DeleteNoteForever, DismissUpdate,
+    EmptyTrash, InstallUpdate, LockNote, NewNote, NextTab, OpenFile, OpenPluginsFolder, PrevTab,
+    ProtectNote, QuickSwitch, ReloadPlugins, RenameNote, RestoreNote, Save, SaveAs, SelectTheme,
+    ShowAbout, ShowTrash, ToggleMenu, ToggleSidebar, ToggleWordWrap, TrashNote, UnprotectNote,
+    ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::app_state::{AppState, app_state};
 use crate::document::{Document, DocumentEvent, Protection};
@@ -41,8 +44,15 @@ pub struct Workspace {
     pub(crate) sidebar_open: bool,
     /// Snapshot of `Notes::recents()` for the sidebar rows, refreshed each render.
     pub(crate) recents: Vec<sweetpad_core::index::NoteMeta>,
+    /// Which list the sidebar shows.
+    pub(crate) sidebar_view: SidebarView,
+    /// Snapshot of `Notes::trashed()` for the trash rows, refreshed each render.
+    pub(crate) trash: Vec<sweetpad_core::index::TrashedNote>,
     pub(crate) quick_switcher: Option<(Entity<QuickSwitcher>, Subscription)>,
     pub(crate) menu: Option<(Entity<Menu>, Subscription)>,
+    /// Where the open menu is drawn: None under the `⋯` button, Some at the mouse.
+    menu_at: Option<gpui::Point<gpui::Pixels>>,
+    pub(crate) rename_prompt: Option<(Entity<RenamePrompt>, Subscription)>,
     pub(crate) dialog: Option<(Entity<ConfirmDialog>, Subscription)>,
     pub(crate) password_prompt: Option<(Entity<PasswordPrompt>, Subscription)>,
     pub(crate) find_bar: Option<(Entity<FindBar>, Subscription)>,
@@ -107,8 +117,12 @@ impl Workspace {
             active: 0,
             sidebar_open: app_state(cx).settings.sidebar_open,
             recents: Vec::new(),
+            sidebar_view: SidebarView::default(),
+            trash: Vec::new(),
             quick_switcher: None,
             menu: None,
+            menu_at: None,
+            rename_prompt: None,
             dialog: None,
             password_prompt: None,
             find_bar: None,
@@ -484,7 +498,19 @@ impl Workspace {
         if let Some(ix) = self.tab_index(id, cx)
             && let Some(doc) = self.remove_tab(ix, window, cx)
         {
-            doc.update(cx, |doc, _| doc.cancel_autosave());
+            let untouched = {
+                let d = doc.read(cx);
+                d.loaded && d.editor.read(cx).text().is_empty() && !d.ever_edited
+            };
+            if untouched {
+                // Nothing worth restoring, as when its tab is closed.
+                self.closed.retain(|d| d.read(cx).note != *id);
+                self.notes.update(cx, |notes, cx| notes.discard(id, cx));
+                return;
+            }
+            // Saved first so a restore brings back the latest text (the writer runs the
+            // write before the move to trash/).
+            doc.update(cx, |doc, cx| doc.flush(cx));
         }
         self.closed.retain(|d| d.read(cx).note != *id);
         self.notes.update(cx, |notes, cx| notes.delete(id, cx));
@@ -700,11 +726,11 @@ impl Workspace {
         }
         items.push(MenuItem::new("check-updates", "Check for updates", CheckForUpdates).section());
         items.push(MenuItem::new("about", "About SweetPad", ShowAbout));
+        items.push(MenuItem::new("show-trash", "Show trash", ShowTrash).section());
         items.push(
-            MenuItem::new("delete-note", "Delete note", DeleteNote)
+            MenuItem::new("delete-note", "Move to trash", DeleteNote)
                 .disabled(no_note)
-                .danger()
-                .section(),
+                .danger(),
         );
         items
     }
@@ -716,7 +742,90 @@ impl Workspace {
             return;
         }
         let items = self.menu_items(cx);
-        let menu = cx.new(|cx| Menu::new(items, window, cx));
+        self.open_menu(items, None, window, cx);
+    }
+
+    /// Right click on a tab: the menu for that tab's note.
+    pub fn open_tab_menu(
+        &mut self,
+        ix: usize,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(doc) = self.tabs.get(ix) {
+            let id = doc.read(cx).note.clone();
+            self.open_note_menu(id, at, window, cx);
+        }
+    }
+
+    /// The context menu for a note: rename it or move it to the trash.
+    pub fn open_note_menu(
+        &mut self,
+        id: NoteId,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let protected = self.notes.read(cx).get(&id).is_some_and(|m| m.protected);
+        let items = vec![
+            MenuItem::new(
+                "rename-note",
+                "Rename\u{2026}",
+                RenameNote { id: id.to_string() },
+            )
+            .disabled(protected.then(|| SharedString::from("Remove protection to rename"))),
+            MenuItem::new(
+                "trash-note",
+                "Move to trash",
+                TrashNote { id: id.to_string() },
+            )
+            .danger(),
+        ];
+        self.open_menu(items, Some(at), window, cx);
+    }
+
+    /// The context menu for a trashed note: restore it or delete it for good.
+    pub fn open_trash_menu(
+        &mut self,
+        id: NoteId,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = vec![
+            MenuItem::new(
+                "restore-note",
+                "Restore",
+                RestoreNote { id: id.to_string() },
+            ),
+            MenuItem::new(
+                "delete-forever",
+                "Delete forever\u{2026}",
+                DeleteNoteForever { id: id.to_string() },
+            )
+            .danger()
+            .section(),
+        ];
+        self.open_menu(items, Some(at), window, cx);
+    }
+
+    fn open_menu(
+        &mut self,
+        items: Vec<MenuItem>,
+        at: Option<gpui::Point<gpui::Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at = at.map(|at| Self::fit_menu(at, items.len(), window));
+        self.menu_at = at;
+        let menu = cx.new(|cx| {
+            let menu = Menu::new(items, window, cx);
+            match at {
+                Some(at) => menu.with_top(f32::from(at.y)),
+                None => menu,
+            }
+        });
         let sub = cx.subscribe_in(&menu, window, |ws, _, event, window, cx| match event {
             MenuEvent::Picked(action) => {
                 let action = action.boxed_clone();
@@ -727,6 +836,21 @@ impl Workspace {
         });
         self.menu = Some((menu, sub));
         cx.notify();
+    }
+
+    /// Keeps a context menu of `rows` rows opened at `at` inside the window.
+    fn fit_menu(
+        at: gpui::Point<gpui::Pixels>,
+        rows: usize,
+        window: &Window,
+    ) -> gpui::Point<gpui::Pixels> {
+        let viewport = window.viewport_size();
+        let height = px(rows as f32 * 30. + 16.);
+        let x =
+            at.x.min(viewport.width - px(super::menu::WIDTH + 4.))
+                .max(px(4.));
+        let y = at.y.min(viewport.height - height - px(4.)).max(px(4.));
+        gpui::point(x, y)
     }
 
     fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -764,30 +888,168 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Asks, then moves the active note to the trash.
-    pub fn confirm_delete_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(doc) = self.active_document() else {
-            return;
-        };
-        let (id, title) = {
-            let doc = doc.read(cx);
-            (doc.note.clone(), doc.title(cx))
-        };
-        let message = format!(
-            "\u{201c}{title}\u{201d} moves to the trash and is deleted for good after 30 days."
-        );
-        let dialog =
-            cx.new(|cx| ConfirmDialog::new("Delete note?", message, "Delete", true, window, cx));
+    /// Moves the active note to the trash. No question: it can be restored.
+    pub fn trash_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(doc) = self.active_document() {
+            let id = doc.read(cx).note.clone();
+            self.delete_note(&id, window, cx);
+        }
+    }
+
+    /// Asks a yes/no question with a red confirm button; `on_confirm` runs on yes.
+    fn ask(
+        &mut self,
+        title: &'static str,
+        message: String,
+        confirm: &'static str,
+        on_confirm: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dialog = cx.new(|cx| ConfirmDialog::new(title, message, confirm, true, window, cx));
         let sub = cx.subscribe_in(&dialog, window, move |ws, _, event, window, cx| {
             ws.dialog = None;
-            match event {
-                DialogEvent::Confirmed => ws.delete_note(&id, window, cx),
-                DialogEvent::Cancelled => ws.focus_active(window, cx),
+            if *event == DialogEvent::Confirmed {
+                on_confirm(ws, window, cx);
             }
+            ws.focus_active(window, cx);
             cx.notify();
         });
         self.dialog = Some((dialog, sub));
         cx.notify();
+    }
+
+    /// Asks, then deletes a trashed note for good.
+    pub fn confirm_delete_forever(
+        &mut self,
+        id: NoteId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self
+            .notes
+            .read(cx)
+            .trashed(cx)
+            .into_iter()
+            .find(|t| t.meta.id == id)
+        else {
+            return;
+        };
+        let title = sidebar::row_title(&entry.meta);
+        let message = format!("\u{201c}{title}\u{201d} is deleted for good. This can't be undone.");
+        self.ask(
+            "Delete forever?",
+            message,
+            "Delete forever",
+            move |ws, _, cx| ws.notes.update(cx, |n, cx| n.delete_forever(&id, cx)),
+            window,
+            cx,
+        );
+    }
+
+    /// Asks, then deletes every trashed note for good.
+    pub fn confirm_empty_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.notes.read(cx).trashed(cx).len();
+        if n == 0 {
+            return;
+        }
+        let what = if n == 1 {
+            "1 note is".to_string()
+        } else {
+            format!("{n} notes are")
+        };
+        self.ask(
+            "Empty trash?",
+            format!("{what} deleted for good. This can't be undone."),
+            "Empty trash",
+            |ws, _, cx| ws.notes.update(cx, |n, cx| n.empty_trash(cx)),
+            window,
+            cx,
+        );
+    }
+
+    /// Asks for a new name for a note. Protected notes can't be renamed.
+    pub fn start_rename(&mut self, id: NoteId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(meta) = self.notes.read(cx).get(&id).cloned() else {
+            return;
+        };
+        if meta.protected {
+            return;
+        }
+        let current = meta.label().unwrap_or_default().to_string();
+        let prompt = cx.new(|cx| RenamePrompt::new(&current, window, cx));
+        let sub = cx.subscribe_in(&prompt, window, move |ws, _, event, window, cx| {
+            ws.rename_prompt = None;
+            // Enter on the unchanged first line must not freeze it as the name.
+            if let RenamePromptEvent::Submitted(name) = event
+                && (name.trim() != current.trim() || meta.name.is_some())
+            {
+                ws.notes.update(cx, |n, cx| n.rename(&id, name, cx));
+            }
+            ws.focus_active(window, cx);
+            cx.notify();
+        });
+        self.rename_prompt = Some((prompt, sub));
+        cx.notify();
+    }
+
+    /// The text in the open rename prompt.
+    pub fn rename_text(&self, cx: &App) -> Option<String> {
+        self.rename_prompt
+            .as_ref()
+            .map(|(p, _)| p.read(cx).text(cx))
+    }
+
+    /// Shows the trash in the sidebar, opening the sidebar if needed.
+    pub fn show_trash(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_view = SidebarView::Trash;
+        if !self.sidebar_open {
+            self.toggle_sidebar(cx);
+        }
+        cx.notify();
+    }
+
+    /// Back to the recent notes in the sidebar.
+    pub fn show_recent(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_view = SidebarView::Recent;
+        cx.notify();
+    }
+
+    fn on_rename_note(&mut self, a: &RenameNote, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = NoteId::parse(&a.id) {
+            self.start_rename(id, window, cx);
+        }
+    }
+
+    fn on_trash_note(&mut self, a: &TrashNote, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = NoteId::parse(&a.id) {
+            self.delete_note(&id, window, cx);
+        }
+    }
+
+    fn on_restore_note(&mut self, a: &RestoreNote, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = NoteId::parse(&a.id) {
+            self.notes.update(cx, |n, cx| n.restore(&id, cx));
+        }
+    }
+
+    fn on_delete_note_forever(
+        &mut self,
+        a: &DeleteNoteForever,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = NoteId::parse(&a.id) {
+            self.confirm_delete_forever(id, window, cx);
+        }
+    }
+
+    fn on_show_trash(&mut self, _: &ShowTrash, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_trash(cx);
+    }
+
+    fn on_empty_trash(&mut self, _: &EmptyTrash, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_empty_trash(window, cx);
     }
 
     fn on_toggle_menu(&mut self, _: &ToggleMenu, window: &mut Window, cx: &mut Context<Self>) {
@@ -795,7 +1057,7 @@ impl Workspace {
     }
 
     fn on_delete_note(&mut self, _: &DeleteNote, window: &mut Window, cx: &mut Context<Self>) {
-        self.confirm_delete_active(window, cx);
+        self.trash_active(window, cx);
     }
 
     /// Prompts for a text file and opens it in a tab (or focuses the tab already linked to it).
@@ -1147,7 +1409,7 @@ impl Workspace {
 
     /// Derives a key on a background thread, writes `.spad` (then wipes `.txt`), clears the
     /// index title.
-    fn protect_document(
+    pub(crate) fn protect_document(
         &mut self,
         doc: Entity<Document>,
         password: String,
@@ -1186,6 +1448,8 @@ impl Workspace {
                         notes.update_meta(&id, cx, |m| {
                             m.protected = true;
                             m.title = None;
+                            // Like the title, a name would sit in index.json in plain text.
+                            m.name = None;
                         });
                         notes.flush(cx);
                     });
@@ -1785,9 +2049,25 @@ impl Workspace {
         status_bar::position_text(line, col, doc.char_count())
     }
 
-    fn title_for_window(&self, cx: &gpui::App) -> String {
+    /// A tab's title: the note's name if it has one, else its first line.
+    pub fn doc_title(&self, doc: &Entity<Document>, cx: &App) -> SharedString {
+        let d = doc.read(cx);
+        if !d.protection.is_locked()
+            && let Some(name) = self
+                .notes
+                .read(cx)
+                .get(&d.note)
+                .and_then(|m| m.name.as_deref())
+                .filter(|n| !n.trim().is_empty())
+        {
+            return name.to_string().into();
+        }
+        d.title(cx)
+    }
+
+    pub(crate) fn title_for_window(&self, cx: &gpui::App) -> String {
         match self.active_document() {
-            Some(doc) => format!("{} — SweetPad", doc.read(cx).title(cx)),
+            Some(doc) => format!("{} — SweetPad", self.doc_title(doc, cx)),
             None => "SweetPad".to_string(),
         }
     }
@@ -1956,9 +2236,13 @@ impl Render for Workspace {
             self.window_title = title;
         }
         if self.sidebar_open {
-            self.recents = self.notes.read(cx).recents();
+            self.trash = self.notes.read(cx).trashed(cx);
+            if self.sidebar_view == SidebarView::Recent {
+                self.recents = self.notes.read(cx).recents();
+            }
         }
         let recents = self.recents.len();
+        let trashed = self.trash.len();
         let c = cx.theme().colors.clone();
         let notes_ref = self.notes.read(cx);
         let tabs = self
@@ -1968,7 +2252,7 @@ impl Render for Workspace {
                 let d = doc.read(cx);
                 let meta = notes_ref.get(&d.note);
                 tab_bar::TabInfo {
-                    title: d.title(cx),
+                    title: self.doc_title(doc, cx),
                     protected: meta.is_some_and(|m| m.protected),
                     dirty: meta.is_some_and(|m| m.linked_path.is_some() && m.file_dirty),
                 }
@@ -2009,6 +2293,12 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_quick_switch))
             .on_action(cx.listener(Self::on_toggle_menu))
             .on_action(cx.listener(Self::on_delete_note))
+            .on_action(cx.listener(Self::on_rename_note))
+            .on_action(cx.listener(Self::on_trash_note))
+            .on_action(cx.listener(Self::on_restore_note))
+            .on_action(cx.listener(Self::on_delete_note_forever))
+            .on_action(cx.listener(Self::on_show_trash))
+            .on_action(cx.listener(Self::on_empty_trash))
             .on_action(cx.listener(Self::on_open_find))
             .on_action(cx.listener(Self::on_find_next))
             .on_action(cx.listener(Self::on_find_prev))
@@ -2025,7 +2315,9 @@ impl Render for Workspace {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .when(self.sidebar_open, |d| d.child(sidebar::render(recents, cx)))
+                    .when(self.sidebar_open, |d| {
+                        d.child(sidebar::render(self.sidebar_view, recents, trashed, cx))
+                    })
                     .child(self.render_editor_area(cx)),
             )
             .when_some(update_bar::render(cx), |d, bar| d.child(bar))
@@ -2063,13 +2355,18 @@ impl Render for Workspace {
                             gpui::MouseButton::Left,
                             cx.listener(|ws, _, window, cx| ws.close_menu(window, cx)),
                         )
-                        .child(
-                            div()
+                        .on_mouse_down(
+                            gpui::MouseButton::Right,
+                            cx.listener(|ws, _, window, cx| ws.close_menu(window, cx)),
+                        )
+                        .child(match self.menu_at {
+                            None => div()
                                 .absolute()
                                 .top(px(super::menu::TOP_OFFSET))
                                 .right(px(4.))
                                 .child(menu),
-                        ),
+                            Some(at) => div().absolute().left(at.x).top(at.y).child(menu),
+                        }),
                 )
             })
             .when_some(self.dialog.as_ref().map(|(d, _)| d.clone()), |d, dialog| {
@@ -2087,6 +2384,25 @@ impl Render for Workspace {
                         .child(dialog),
                 )
             })
+            .when_some(
+                self.rename_prompt.as_ref().map(|(p, _)| p.clone()),
+                |d, prompt| {
+                    d.child(
+                        div()
+                            .id("rename-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(gpui::black().opacity(0.25))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .child(prompt),
+                    )
+                },
+            )
             .when_some(
                 self.password_prompt.as_ref().map(|(p, _)| p.clone()),
                 |d, prompt| {
@@ -2632,7 +2948,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn delete_asks_then_trashes(cx: &mut TestAppContext) {
+    fn move_to_trash_needs_no_question(cx: &mut TestAppContext) {
         let dir = test_support::init(cx);
         let (ws, cx) = workspace(cx);
         cx.simulate_input("bye");
@@ -2643,37 +2959,11 @@ mod tests {
 
         click(cx, "menu-button");
         click(cx, "menu-item-delete-note");
-        assert!(dialog_open(&ws, cx), "asks first");
-        assert_eq!(open_titles(&ws, cx), ["bye"], "nothing deleted yet");
-        cx.simulate_keystrokes("enter");
-        assert!(!dialog_open(&ws, cx));
+        assert!(!dialog_open(&ws, cx), "it can be restored from the trash");
         assert!(open_titles(&ws, cx).is_empty());
         cx.update(|_, cx| test_support::flush_app(cx));
         assert!(!store.plain_path(&id).exists());
         assert_eq!(std::fs::read_dir(store.trash_dir()).unwrap().count(), 1);
-    }
-
-    #[gpui::test]
-    fn delete_cancel_keeps_note(cx: &mut TestAppContext) {
-        let _dir = test_support::init(cx);
-        let (ws, cx) = workspace(cx);
-        cx.simulate_input("stay");
-        click(cx, "menu-button");
-        click(cx, "menu-item-delete-note");
-        cx.simulate_keystrokes("escape");
-        assert!(!dialog_open(&ws, cx));
-        assert_eq!(open_titles(&ws, cx), ["stay"]);
-        // The cancel button works too.
-        click(cx, "menu-button");
-        click(cx, "menu-item-delete-note");
-        click(cx, "dialog-cancel");
-        assert!(!dialog_open(&ws, cx));
-        cx.simulate_input("!");
-        assert_eq!(open_titles(&ws, cx), ["stay!"], "focus returns to the note");
-        assert_eq!(
-            ws.read_with(cx, |ws, cx| ws.notes.read(cx).recents().len()),
-            1
-        );
     }
 
     #[gpui::test]
@@ -2694,15 +2984,17 @@ mod tests {
         cx.simulate_input("x");
         click(cx, "menu-button");
         for _ in 0..20 {
-            cx.simulate_keystrokes("down"); // stops at the last item: Delete note
+            cx.simulate_keystrokes("down"); // stops at the last item: Move to trash
         }
         cx.simulate_keystrokes("enter");
-        assert!(dialog_open(&ws, cx));
-        cx.simulate_keystrokes("escape");
+        assert!(
+            open_titles(&ws, cx).is_empty(),
+            "the note went to the trash"
+        );
         click(cx, "menu-button");
         cx.simulate_keystrokes("down up enter"); // back to New note
         assert!(!dialog_open(&ws, cx));
-        assert_eq!(open_titles(&ws, cx).len(), 2);
+        assert_eq!(open_titles(&ws, cx).len(), 1);
     }
 
     #[gpui::test]

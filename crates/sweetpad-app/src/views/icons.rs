@@ -15,6 +15,9 @@ pub const DOWN: &str = "\u{E70D}";
 pub const CHECK: &str = "\u{E73E}";
 pub const LOCK: &str = "\u{E72E}";
 pub const SEARCH: &str = "\u{E721}";
+pub const TRASH: &str = "\u{E74D}";
+pub const RESTORE: &str = "\u{E7A7}";
+pub const BACK: &str = "\u{E72B}";
 
 /// A centered icon glyph at `size` pixels; color comes from the parent.
 pub fn icon(glyph: &'static str, size: f32) -> Div {

@@ -8,6 +8,33 @@ pub struct SelectTheme {
     pub id: String,
 }
 
+/// Note actions from a context menu: they name the note (its id) they act on.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = notes, no_json)]
+pub struct RenameNote {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = notes, no_json)]
+pub struct TrashNote {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = notes, no_json)]
+pub struct RestoreNote {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = notes, no_json)]
+pub struct DeleteNoteForever {
+    pub id: String,
+}
+
+actions!(trash, [ShowTrash, EmptyTrash]);
+
 actions!(plugins, [ReloadPlugins, OpenPluginsFolder]);
 
 actions!(

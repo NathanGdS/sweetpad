@@ -13,7 +13,7 @@ use crate::theme::{ActiveTheme, hsla};
 actions!(menu, [SelectNext, SelectPrev]);
 
 pub const MENU_CONTEXT: &str = "Menu";
-const WIDTH: f32 = 260.;
+pub const WIDTH: f32 = 260.;
 /// Where the workspace places the menu: just under the tab bar.
 pub const TOP_OFFSET: f32 = super::tab_bar::TAB_BAR_HEIGHT;
 
@@ -87,6 +87,8 @@ pub struct Menu {
     items: Vec<MenuItem>,
     selected: Option<usize>,
     scroll: ScrollHandle,
+    /// Distance from the window top to the menu, to fit its height in the window.
+    top: f32,
 }
 
 impl EventEmitter<MenuEvent> for Menu {}
@@ -107,7 +109,14 @@ impl Menu {
             items,
             selected,
             scroll: ScrollHandle::new(),
+            top: TOP_OFFSET,
         }
+    }
+
+    /// For a menu drawn `top` pixels below the window top (a context menu).
+    pub fn with_top(mut self, top: f32) -> Self {
+        self.top = top;
+        self
     }
 
     /// Child index of row `ix` in the panel (separators are children too).
@@ -168,8 +177,8 @@ impl Menu {
 
 impl Render for Menu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Room below the tab bar, keeping a small gap above the window edge.
-        let max_height = (window.viewport_size().height - px(TOP_OFFSET + 8.)).max(px(120.));
+        // Room below the menu's top, keeping a small gap above the window edge.
+        let max_height = (window.viewport_size().height - px(self.top + 8.)).max(px(72.));
         let c = cx.theme().colors.clone();
         let mut separators = 0;
         let mut rows = Vec::with_capacity(self.items.len() * 2);
