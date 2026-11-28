@@ -79,7 +79,14 @@ impl Store {
     /// then repairs notes left half-protected by a crash (see `reconcile`).
     pub fn load_index(&self) -> Index {
         let path = self.index_path();
-        let mut index = if path.exists() {
+        let mut index = if !path.exists() {
+            self.rebuild_index()
+        } else if !readable(&path) {
+            // Held by another process (antivirus, backup): an empty index here would be
+            // saved over the real one, so rebuild from the note files instead.
+            log::warn!("index.json can't be read; rebuilding from notes/");
+            self.rebuild_index()
+        } else {
             let index: Index = crate::fsio::read_json_or_default(&path);
             if path.exists() {
                 index
@@ -87,11 +94,29 @@ impl Store {
                 // The file was corrupt and has been moved aside.
                 self.rebuild_index()
             }
-        } else {
-            self.rebuild_index()
         };
+        self.add_missing(&mut index);
         self.reconcile(&mut index);
         index
+    }
+
+    /// Adds notes whose file is in `notes/` but not in the index (an index write that
+    /// failed before quitting), so they are never lost from view.
+    fn add_missing(&self, index: &mut Index) {
+        let Ok(entries) = fs::read_dir(self.notes_dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let known = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(NoteId::parse)
+                .is_some_and(|id| index.get(&id).is_some());
+            if !known && let Some(meta) = meta_from_file(&path, entry.metadata().ok()) {
+                index.upsert(meta);
+            }
+        }
     }
 
     /// Builds an index by scanning `notes/`. Files whose name is not a note id are skipped.
@@ -101,40 +126,9 @@ impl Store {
             return index;
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            let (Some(stem), Some(ext)) = (
-                path.file_stem().and_then(|s| s.to_str()),
-                path.extension().and_then(|s| s.to_str()),
-            ) else {
+            let Some(meta) = meta_from_file(&entry.path(), entry.metadata().ok()) else {
                 continue;
             };
-            let Some(id) = NoteId::parse(stem) else {
-                continue;
-            };
-            let metadata = entry.metadata().ok();
-            let updated = metadata
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .map(system_time_ms)
-                .unwrap_or(0);
-            let created = metadata
-                .as_ref()
-                .and_then(|m| m.created().ok())
-                .map(system_time_ms)
-                .unwrap_or(updated);
-            let mut meta = match ext {
-                PLAIN_EXT => {
-                    let content = fs::read_to_string(&path).unwrap_or_default();
-                    NoteMeta::new(id, updated, Some(title_from_content(&content)))
-                }
-                SEALED_EXT => {
-                    let mut meta = NoteMeta::new(id, updated, None);
-                    meta.protected = true;
-                    meta
-                }
-                _ => continue,
-            };
-            meta.created = created.min(updated);
             match index.get(&meta.id) {
                 // A .spad wins over a stray .txt of the same note.
                 Some(existing) if existing.protected => {}
@@ -144,17 +138,34 @@ impl Store {
         index
     }
 
-    /// A note with both a `.spad` and a `.txt` was being protected when the app stopped:
-    /// the encrypted copy is complete (it is written first), so the plain one is wiped.
+    /// Repairs notes whose files and index entry disagree after a crash or a failed write.
+    ///
+    /// With both a `.spad` and a `.txt`, the newer file is the note: protecting writes the
+    /// `.spad` after the `.txt` existed (ties go to the `.spad`), while a `.txt` edited
+    /// after removing protection is newer than the leftover `.spad`. The other file is
+    /// wiped. With one file, the protected flag follows that file.
     fn reconcile(&self, index: &mut Index) {
         for meta in &mut index.notes {
             let plain = self.plain_path(&meta.id);
-            if self.sealed_path(&meta.id).exists() {
-                if plain.exists()
-                    && let Err(e) = wipe(&plain)
-                {
-                    log::warn!("can't remove stray plain copy {}: {e}", plain.display());
+            let sealed = self.sealed_path(&meta.id);
+            let keep_plain = match (plain.exists(), sealed.exists()) {
+                (true, true) => {
+                    let keep_plain = modified_ms(&plain) > modified_ms(&sealed);
+                    let stray = if keep_plain { &sealed } else { &plain };
+                    if let Err(e) = wipe(stray) {
+                        log::warn!("can't remove stray copy {}: {e}", stray.display());
+                    }
+                    keep_plain
                 }
+                (false, true) => false,
+                (true, false) if meta.protected => true,
+                _ => continue,
+            };
+            if keep_plain {
+                let content = fs::read_to_string(&plain).unwrap_or_default();
+                meta.protected = false;
+                meta.title = Some(title_from_content(&content));
+            } else {
                 meta.protected = true;
                 meta.title = None;
             }
@@ -208,6 +219,57 @@ fn trash_deleted_at(name: &str) -> Option<i64> {
     let deleted_at = parts.next()?.parse().ok()?;
     let _ext = parts.next()?;
     (parts.next().is_none() && NoteId::parse(id).is_some()).then_some(deleted_at)
+}
+
+/// Index entry for a file in `notes/` (None if its name isn't `<id>.txt` / `<id>.spad`).
+fn meta_from_file(path: &Path, metadata: Option<fs::Metadata>) -> Option<NoteMeta> {
+    let stem = path.file_stem().and_then(|s| s.to_str())?;
+    let ext = path.extension().and_then(|s| s.to_str())?;
+    let id = NoteId::parse(stem)?;
+    let updated = metadata
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .map(system_time_ms)
+        .unwrap_or(0);
+    let created = metadata
+        .as_ref()
+        .and_then(|m| m.created().ok())
+        .map(system_time_ms)
+        .unwrap_or(updated);
+    let mut meta = match ext {
+        PLAIN_EXT => {
+            let content = fs::read_to_string(path).unwrap_or_default();
+            NoteMeta::new(id, updated, Some(title_from_content(&content)))
+        }
+        SEALED_EXT => {
+            let mut meta = NoteMeta::new(id, updated, None);
+            meta.protected = true;
+            meta
+        }
+        _ => return None,
+    };
+    meta.created = created.min(updated);
+    Some(meta)
+}
+
+/// Tries to open `path` for reading a few times (another process may hold it briefly).
+fn readable(path: &Path) -> bool {
+    for attempt in 0..5 {
+        if fs::File::open(path).is_ok() {
+            return true;
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+    false
+}
+
+fn modified_ms(path: &Path) -> i64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(system_time_ms)
+        .unwrap_or(0)
 }
 
 fn system_time_ms(time: std::time::SystemTime) -> i64 {
@@ -323,6 +385,89 @@ mod tests {
         let meta = loaded.get(&id(A)).unwrap();
         assert!(meta.protected);
         assert_eq!(meta.title, None);
+    }
+
+    fn set_mtime(path: &Path, ms: u64) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(UNIX_EPOCH + std::time::Duration::from_millis(ms))
+            .unwrap();
+    }
+
+    #[test]
+    fn newer_plain_copy_wins_over_a_leftover_sealed_one() {
+        // Protection was removed, the .spad wipe failed, and the user kept editing.
+        let (_dir, store) = store();
+        std::fs::write(store.sealed_path(&id(A)), b"SPAD old").unwrap();
+        std::fs::write(store.plain_path(&id(A)), "Edited for days").unwrap();
+        set_mtime(&store.sealed_path(&id(A)), 1_000_000);
+        set_mtime(&store.plain_path(&id(A)), 9_000_000);
+        let mut index = Index::default();
+        let mut meta = NoteMeta::new(id(A), 1, None);
+        meta.protected = true; // the index write failed too
+        index.upsert(meta);
+        crate::fsio::write_json(&store.index_path(), &index).unwrap();
+
+        let loaded = store.load_index();
+        assert_eq!(store.read_plain(&id(A)).unwrap(), "Edited for days");
+        assert!(!store.sealed_path(&id(A)).exists());
+        let meta = loaded.get(&id(A)).unwrap();
+        assert!(!meta.protected);
+        assert_eq!(meta.title.as_deref(), Some("Edited for days"));
+    }
+
+    #[test]
+    fn lone_plain_file_clears_a_stale_protected_flag() {
+        let (_dir, store) = store();
+        std::fs::write(store.plain_path(&id(A)), "Plain again").unwrap();
+        let mut index = Index::default();
+        let mut meta = NoteMeta::new(id(A), 1, None);
+        meta.protected = true;
+        index.upsert(meta);
+        crate::fsio::write_json(&store.index_path(), &index).unwrap();
+
+        let meta = store.load_index().get(&id(A)).unwrap().clone();
+        assert!(
+            !meta.protected,
+            "opens as a plain note, not a damaged locked one"
+        );
+        assert_eq!(meta.title.as_deref(), Some("Plain again"));
+    }
+
+    #[test]
+    fn notes_missing_from_the_index_are_added_back() {
+        let (_dir, store) = store();
+        std::fs::write(store.plain_path(&id(A)), "Known").unwrap();
+        std::fs::write(store.plain_path(&id(B)), "Orphan").unwrap();
+        let mut index = Index::default();
+        index.upsert(NoteMeta::new(id(A), 1, Some("Known".into())));
+        crate::fsio::write_json(&store.index_path(), &index).unwrap();
+
+        let loaded = store.load_index();
+        assert_eq!(loaded.get(&id(B)).unwrap().title.as_deref(), Some("Orphan"));
+        assert_eq!(loaded.get(&id(A)).unwrap().title.as_deref(), Some("Known"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_index_is_rebuilt_not_emptied() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_dir, store) = store();
+        std::fs::write(store.plain_path(&id(A)), "Still here").unwrap();
+        let mut index = Index::default();
+        index.upsert(NoteMeta::new(id(A), 1, Some("Still here".into())));
+        crate::fsio::write_json(&store.index_path(), &index).unwrap();
+        // Another process holds index.json without sharing it.
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(store.index_path())
+            .unwrap();
+
+        let loaded = store.load_index();
+        assert!(
+            loaded.get(&id(A)).is_some(),
+            "notes are rebuilt from notes/"
+        );
     }
 
     #[test]

@@ -356,6 +356,42 @@ mod tests {
     }
 
     #[gpui::test]
+    fn saves_land_in_the_order_they_were_made(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let prompts = FakePrompts::install(cx);
+        let file = dir.path().join("linked.txt");
+        std::fs::write(&file, "v1").unwrap();
+        prompts.push_open(Some(file.clone()));
+        let (_ws, cx) = workspace(cx);
+        cx.simulate_keystrokes("ctrl-o");
+        cx.run_until_parked();
+        // A slow disk: the writer is busy for a while (renaming onto a folder is retried
+        // for about a second), with an older save of this file queued behind that.
+        let writer = sweetpad_core::writer::DiskWriter::spawn_with_retry(
+            0,
+            std::time::Duration::from_millis(1),
+        );
+        cx.update(|_, cx| {
+            cx.global_mut::<crate::app_state::AppState>().writer = writer.clone();
+        });
+        let blocked = dir.path().join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        writer.write(blocked, b"x".to_vec());
+        writer.write(file.clone(), b"older save".to_vec());
+
+        cx.simulate_input("!");
+        cx.simulate_keystrokes("ctrl-s");
+        cx.run_until_parked();
+        assert!(writer.flush(std::time::Duration::from_secs(15)));
+
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"!v1",
+            "the newest save wins"
+        );
+    }
+
+    #[gpui::test]
     fn save_asks_when_changed_on_disk(cx: &mut TestAppContext) {
         let dir = test_support::init(cx);
         let prompts = FakePrompts::install(cx);

@@ -530,6 +530,48 @@ mod tests {
     }
 
     #[gpui::test]
+    fn protect_keeps_the_plain_copy_when_the_sealed_write_fails(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let store = Store::new(dir.path().to_path_buf());
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("Only copy of this");
+        cx.update(|_, cx| assert!(flush_all(cx)));
+        let id = ws.read_with(cx, |ws, cx| ws.tabs[0].read(cx).note.clone());
+        // A folder where the .spad goes: the sealed write fails.
+        std::fs::create_dir(store.sealed_path(&id)).unwrap();
+
+        protect_active(&ws, "pw", cx);
+
+        assert_eq!(
+            store.read_plain(&id).unwrap(),
+            "Only copy of this",
+            "the plain copy survives a failed sealed write"
+        );
+    }
+
+    #[gpui::test]
+    fn unprotect_keeps_the_sealed_copy_when_the_plain_write_fails(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let store = Store::new(dir.path().to_path_buf());
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("Sealed only");
+        let id = ws.read_with(cx, |ws, cx| ws.tabs[0].read(cx).note.clone());
+        protect_active(&ws, "pw", cx);
+        assert!(store.sealed_path(&id).exists());
+        std::fs::create_dir(store.plain_path(&id)).unwrap();
+
+        cx.dispatch_action(UnprotectNote);
+        cx.run_until_parked();
+        cx.simulate_input("pw");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|_, cx| test_support::flush_app(cx));
+
+        let sealed = store.read_sealed(&id).expect("the .spad survives");
+        assert_eq!(open("pw", &sealed).unwrap().0, "Sealed only");
+    }
+
+    #[gpui::test]
     fn change_password_old_fails_new_works(cx: &mut TestAppContext) {
         let dir = test_support::init(cx);
         let store = Store::new(dir.path().to_path_buf());

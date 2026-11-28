@@ -299,7 +299,14 @@ impl Updater {
                         installer: installer.clone(),
                     };
                     cx.notify();
-                    crate::persistence::flush_all(cx);
+                    if !crate::persistence::flush_and_check(cx) {
+                        // Restarting now would lose the unsaved text.
+                        u.status = UpdateStatus::Failed(
+                            "Some changes aren't saved yet. Try again once they are.".into(),
+                        );
+                        cx.notify();
+                        return;
+                    }
                     let pid = std::process::id();
                     let args = vec![
                         "/S".to_string(),
@@ -536,6 +543,35 @@ mod tests {
         );
         assert!(!target.exists(), "unverified installer is never written");
         assert!(spawner.calls.lock().unwrap().is_empty());
+    }
+
+    #[gpui::test]
+    fn install_waits_while_a_note_is_not_saved(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let bytes = b"valid-signed-installer-payload".to_vec();
+        let manifest = signed_manifest("9.9.3", &bytes, &SECRET);
+        let client = FakeClient::new(Ok(manifest), Ok(bytes));
+        let spawner = Arc::new(FakeSpawner::default());
+        let updater = setup_updater(cx, "0.1.0", client, spawner.clone());
+        // A write that keeps failing (a folder where the file goes).
+        let blocked = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            let writer = crate::app_state::app_state(cx).writer.clone();
+            writer.write(blocked.path().to_path_buf(), b"x".to_vec());
+            assert!(writer.flush(std::time::Duration::from_secs(5)));
+        });
+
+        updater.update(cx, |u, cx| u.check(true, cx));
+        cx.run_until_parked();
+        updater.update(cx, |u, cx| u.install(cx));
+        cx.run_until_parked();
+
+        assert!(spawner.calls.lock().unwrap().is_empty(), "no restart");
+        let status = updater.read_with(cx, |u, _| u.status.clone());
+        assert!(
+            matches!(&status, UpdateStatus::Failed(m) if m.contains("saved")),
+            "{status:?}"
+        );
     }
 
     #[gpui::test]

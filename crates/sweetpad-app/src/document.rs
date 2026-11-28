@@ -235,10 +235,10 @@ impl Document {
         }));
     }
 
-    /// Queues the text for writing now if it changed.
+    /// Queues the text for writing now if it changed or its last write failed.
     pub fn flush(&mut self, cx: &mut Context<Self>) {
         self.autosave = None;
-        if self.dirty && self.loaded && !self.protection.is_locked() {
+        if (self.dirty || self.save_failed(cx)) && self.loaded && !self.protection.is_locked() {
             self.write(cx);
         }
     }
