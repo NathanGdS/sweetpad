@@ -74,13 +74,18 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 // Antivirus and the search indexer briefly hold files open without delete sharing,
-// which makes the rename fail; a short retry gets past them.
+// which makes the rename fail; a short retry gets past them. When the target directory
+// does not exist yet (or is a file), fail immediately instead of sleeping.
 fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
     let mut attempt = 1;
     loop {
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(e) if attempt < RENAME_ATTEMPTS && e.kind() != io::ErrorKind::NotFound => {
+            Err(e)
+                if attempt < RENAME_ATTEMPTS
+                    && e.kind() != io::ErrorKind::NotFound
+                    && to.parent().is_some_and(Path::is_dir) =>
+            {
                 thread::sleep(Duration::from_millis(25 * u64::from(attempt)));
                 attempt += 1;
             }

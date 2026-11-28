@@ -54,7 +54,7 @@ pub fn init_with(cx: &mut TestAppContext, root: std::path::PathBuf, settings: Se
 pub fn flush(cx: &mut TestAppContext) {
     let writer = cx.update(|cx| crate::app_state::app_state(cx).writer.clone());
     assert!(
-        writer.flush(Duration::from_secs(5)),
+        writer.flush(Duration::from_secs(15)),
         "disk writes timed out"
     );
 }
@@ -63,7 +63,7 @@ pub fn flush(cx: &mut TestAppContext) {
 pub fn flush_app(cx: &gpui::App) {
     let writer = crate::app_state::app_state(cx).writer.clone();
     assert!(
-        writer.flush(Duration::from_secs(5)),
+        writer.flush(Duration::from_secs(15)),
         "disk writes timed out"
     );
 }

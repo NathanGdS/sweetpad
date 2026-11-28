@@ -60,6 +60,7 @@ impl Op {
 struct State {
     queue: VecDeque<Op>,
     busy: bool,
+    stopped: bool,
     failures: HashMap<PathBuf, String>,
     completed: usize,
 }
@@ -69,6 +70,17 @@ struct Shared {
     changed: Condvar,
     retries: u32,
     retry_delay: Duration,
+}
+
+impl Drop for DiskWriter {
+    fn drop(&mut self) {
+        // When the last handle to a writer is dropped (e.g. a test finishes), stop its
+        // worker thread so it stops touching the temp directory.
+        if Arc::strong_count(&self.shared) == 2 {
+            self.lock().stopped = true;
+            self.shared.changed.notify_all();
+        }
+    }
 }
 
 /// Handle to the writer thread. Cheap to clone; all clones share the same queue.
@@ -180,6 +192,9 @@ fn worker_loop(shared: &Shared) {
         let op = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
+                if state.stopped {
+                    return;
+                }
                 if let Some(op) = state.queue.pop_front() {
                     state.busy = true;
                     break op;
