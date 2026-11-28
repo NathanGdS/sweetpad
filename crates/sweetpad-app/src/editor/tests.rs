@@ -95,6 +95,15 @@ fn backspace_and_word_delete(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn restored_caret_inside_a_letter_snaps_to_its_start(cx: &mut TestAppContext) {
+    let editor = cx.new(|cx| Editor::new(EditorMode::MultiLine, "e\u{301}x", cx));
+    editor.update(cx, |e, cx| {
+        e.set_selection(sweetpad_core::selection::Selection::caret(1), cx)
+    });
+    assert_eq!(editor.read_with(cx, |e, _| e.selection().head), 0);
+}
+
+#[gpui::test]
 fn backspace_removes_whole_grapheme(cx: &mut TestAppContext) {
     let (view, cx) = editor(cx, EditorMode::MultiLine, "a👍🏽");
     cx.simulate_keystrokes("ctrl-end backspace");

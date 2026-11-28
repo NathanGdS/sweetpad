@@ -79,16 +79,29 @@ pub fn is_newer(current: &str, candidate: &str) -> bool {
     current != semver::Version::new(0, 0, 0) && candidate.pre.is_empty() && candidate > current
 }
 
-/// The Windows asset, refusing any download that isn't one of this repo's releases.
+/// The Windows asset, refusing any download that isn't this repo's release of exactly
+/// the manifest's version: the installer signature covers only the bytes, so this keeps an
+/// older signed installer from being offered under a newer version (a downgrade).
 pub fn asset_for_platform(manifest: &UpdateManifest) -> Result<&PlatformAsset, UpdateError> {
     let asset = manifest
         .platforms
         .get(PLATFORM_KEY)
         .ok_or(UpdateError::NoAssetForPlatform)?;
-    if !asset.url.starts_with(DOWNLOAD_PREFIX) {
+    let release = format!("{DOWNLOAD_PREFIX}v{}/", manifest.version);
+    if !asset.url.starts_with(&release) {
         return Err(UpdateError::ForeignUrl(asset.url.clone()));
     }
     Ok(asset)
+}
+
+/// Release pages of this repository; the manifest's `notes` link is opened only if it is
+/// one of them.
+pub const RELEASES_PAGE_PREFIX: &str = "https://github.com/NathanGdS/sweetpad/releases";
+
+/// Whether `url` is safe to open as release notes.
+pub fn is_release_page(url: &str) -> bool {
+    url.strip_prefix(RELEASES_PAGE_PREFIX)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Checks the sha256 first (cheap, catches damage), then the ed25519 signature.
@@ -192,6 +205,33 @@ mod tests {
         let url = format!("{DOWNLOAD_PREFIX}v1.2.0/x.exe");
         let m = parse_manifest(&manifest_json(&url, "s", "g")).unwrap();
         assert_eq!(asset_for_platform(&m).unwrap().url, url);
+    }
+
+    #[test]
+    fn rejects_an_installer_from_another_release() {
+        // An older signed installer offered under a newer version number (a downgrade).
+        let url = format!("{DOWNLOAD_PREFIX}v0.1.0/sweetpad-0.1.0-windows-amd64-setup.exe");
+        let m = parse_manifest(&manifest_json(&url, "s", "g")).unwrap();
+        assert_eq!(
+            asset_for_platform(&m).unwrap_err(),
+            UpdateError::ForeignUrl(url)
+        );
+    }
+
+    #[test]
+    fn only_this_repos_release_pages_are_opened() {
+        assert!(is_release_page(
+            "https://github.com/NathanGdS/sweetpad/releases/tag/v1.2.0"
+        ));
+        for url in [
+            "https://example/notes",
+            "file:///C:/Windows/System32/calc.exe",
+            "https://github.com/NathanGdS/sweetpad-evil/releases/tag/v1",
+            "http://github.com/NathanGdS/sweetpad/releases/tag/v1",
+            "",
+        ] {
+            assert!(!is_release_page(url), "{url}");
+        }
     }
 
     #[test]

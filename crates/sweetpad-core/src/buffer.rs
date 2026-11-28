@@ -129,6 +129,17 @@ impl Buffer {
         self.replace(edit.range.clone(), &edit.new_text);
     }
 
+    /// Like [`Buffer::clip`], but also moves back out of a grapheme (a letter plus its
+    /// combining marks), so a caret from a click or a saved session never splits one.
+    pub fn clip_grapheme(&self, offset: usize) -> usize {
+        let offset = self.clip(offset);
+        let mut cursor = GraphemeCursor::new(offset, self.len(), true);
+        match cursor.is_boundary(&self.text, 0) {
+            Ok(false) => self.prev_grapheme(offset),
+            _ => offset,
+        }
+    }
+
     pub fn prev_grapheme(&self, offset: usize) -> usize {
         let offset = self.clip(offset);
         let mut cursor = GraphemeCursor::new(offset, self.len(), true);
@@ -294,6 +305,17 @@ mod tests {
         assert_eq!(b.text(), "hello world");
         b.apply(&edit);
         assert_eq!(b.text(), "goodbye world");
+    }
+
+    #[test]
+    fn clip_grapheme_never_splits_a_letter() {
+        // "e" + combining acute accent, then "x".
+        let b = Buffer::new("e\u{301}x");
+        assert_eq!(b.clip_grapheme(1), 0, "between e and its accent");
+        assert_eq!(b.clip_grapheme(2), 0, "inside the accent's bytes");
+        assert_eq!(b.clip_grapheme(3), 3);
+        assert_eq!(b.clip_grapheme(99), b.len());
+        assert_eq!(b.clip_grapheme(0), 0);
     }
 
     #[test]

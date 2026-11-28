@@ -34,6 +34,9 @@ pub enum Acquired {
 pub struct SingleInstance {
     mutex: Handle,
     pipe_name: String,
+    /// Created with the lock, so a second launch can connect while this one is still
+    /// opening its window; requests wait in it until `listen` serves them.
+    pipe: Option<Handle>,
 }
 
 /// A raw handle that may move to the pipe thread.
@@ -88,23 +91,25 @@ impl SingleInstance {
         } else if err == ERROR_ALREADY_EXISTS {
             return Acquired::Second;
         }
-        Acquired::First(SingleInstance {
-            mutex,
-            pipe_name: pipe_name(data_dir),
-        })
-    }
-
-    /// Serves activation requests on a background thread for the rest of the process.
-    /// The pipe exists when this returns, so a launch right after can reach it.
-    pub fn listen(self, on_activate: impl Fn() + Send + 'static) {
-        let name = wide(&self.pipe_name);
-        let mut pipe = match create_pipe(&name) {
+        let pipe_name = pipe_name(data_dir);
+        let pipe = match create_pipe(&wide(&pipe_name)) {
             Ok(pipe) => Some(pipe),
             Err(e) => {
                 log::warn!("can't create the instance pipe: {e}");
                 None
             }
         };
+        Acquired::First(SingleInstance {
+            mutex,
+            pipe_name,
+            pipe,
+        })
+    }
+
+    /// Serves activation requests on a background thread for the rest of the process.
+    pub fn listen(mut self, on_activate: impl Fn() + Send + 'static) {
+        let name = wide(&self.pipe_name);
+        let mut pipe = self.pipe.take();
         let spawned = std::thread::Builder::new()
             .name("sweetpad-instance".into())
             .spawn(move || {
@@ -199,7 +204,8 @@ pub fn signal_first(data_dir: &Path) -> io::Result<()> {
         match std::fs::OpenOptions::new().write(true).open(&name) {
             Ok(mut pipe) => return pipe.write_all(ACTIVATE),
             Err(e)
-                if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                if (e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                    || e.kind() == io::ErrorKind::NotFound)
                     && Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(20));
@@ -230,6 +236,16 @@ mod tests {
             matches!(SingleInstance::acquire(dir.path()), Acquired::First(_)),
             "the lock is released with the first instance"
         );
+    }
+
+    #[test]
+    fn second_launch_reaches_the_first_before_it_listens() {
+        // The first instance is still opening its window: listen() hasn't run yet.
+        let dir = tempfile::tempdir().unwrap();
+        let first = SingleInstance::acquire(dir.path());
+        assert!(matches!(first, Acquired::First(_)));
+        signal_first(dir.path()).expect("the pipe exists right after acquire");
+        drop(first);
     }
 
     #[test]

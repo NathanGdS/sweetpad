@@ -78,26 +78,36 @@ impl Store {
     /// Loads `index.json`, rebuilding it from `notes/` when it is missing or unreadable,
     /// then repairs notes left half-protected by a crash (see `reconcile`).
     pub fn load_index(&self) -> Index {
+        self.load_index_repaired().0
+    }
+
+    /// Like [`Store::load_index`], and also says whether the result differs from
+    /// `index.json` (rebuilt or repaired), so the caller writes it back: a plain title
+    /// left there after protecting must not stay on disk.
+    pub fn load_index_repaired(&self) -> (Index, bool) {
         let path = self.index_path();
-        let mut index = if !path.exists() {
-            self.rebuild_index()
+        let (mut index, rebuilt) = if !path.exists() {
+            (self.rebuild_index(), true)
         } else if !readable(&path) {
             // Held by another process (antivirus, backup): an empty index here would be
             // saved over the real one, so rebuild from the note files instead.
             log::warn!("index.json can't be read; rebuilding from notes/");
-            self.rebuild_index()
+            (self.rebuild_index(), true)
         } else {
             let index: Index = crate::fsio::read_json_or_default(&path);
             if path.exists() {
-                index
+                (index, false)
             } else {
                 // The file was corrupt and has been moved aside.
-                self.rebuild_index()
+                (self.rebuild_index(), true)
             }
         };
+        let before = index.clone();
         self.add_missing(&mut index);
         self.reconcile(&mut index);
-        index
+        // A first run (nothing on disk yet) has nothing worth writing.
+        let repaired = (rebuilt && !index.notes.is_empty()) || index != before;
+        (index, repaired)
     }
 
     /// Adds notes whose file is in `notes/` but not in the index (an index write that
@@ -152,7 +162,7 @@ impl Store {
                 (true, true) => {
                     let keep_plain = modified_ms(&plain) > modified_ms(&sealed);
                     let stray = if keep_plain { &sealed } else { &plain };
-                    if let Err(e) = wipe(stray) {
+                    if let Err(e) = crate::fsio::wipe_file(stray) {
                         log::warn!("can't remove stray copy {}: {e}", stray.display());
                     }
                     keep_plain
@@ -276,12 +286,6 @@ fn system_time_ms(time: std::time::SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-fn wipe(path: &Path) -> io::Result<()> {
-    let len = fs::metadata(path)?.len() as usize;
-    fs::write(path, vec![0u8; len])?;
-    fs::remove_file(path)
 }
 
 #[cfg(test)]
@@ -431,6 +435,24 @@ mod tests {
             "opens as a plain note, not a damaged locked one"
         );
         assert_eq!(meta.title.as_deref(), Some("Plain again"));
+    }
+
+    #[test]
+    fn load_says_when_the_index_needs_saving() {
+        let (_dir, store) = store();
+        std::fs::write(store.sealed_path(&id(A)), b"SPAD").unwrap();
+        let mut index = Index::default();
+        // The index write after protecting failed: the plain title is still there.
+        index.upsert(NoteMeta::new(id(A), 1, Some("Secret title".into())));
+        crate::fsio::write_json(&store.index_path(), &index).unwrap();
+
+        let (loaded, repaired) = store.load_index_repaired();
+        assert!(repaired);
+        assert_eq!(loaded.get(&id(A)).unwrap().title, None);
+
+        crate::fsio::write_json(&store.index_path(), &loaded).unwrap();
+        let (_, repaired) = store.load_index_repaired();
+        assert!(!repaired, "a consistent index needs no write");
     }
 
     #[test]

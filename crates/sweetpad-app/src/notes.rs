@@ -22,17 +22,23 @@ pub struct Notes {
     /// The index changed since it was last queued for writing.
     dirty: bool,
     save_task: Option<Task<()>>,
+    /// Moves to `trash/` not known to be done yet: (from, to). A failed move is retried
+    /// so the file isn't left in `notes/` without an index entry.
+    trashing: Vec<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 impl EventEmitter<NotesEvent> for Notes {}
 
 impl Notes {
     /// Reads `index.json` (rebuilt from `notes/` when missing or corrupt).
+    /// A rebuilt or repaired index is marked dirty so the next flush writes it.
     pub fn load(cx: &App) -> Notes {
+        let (index, repaired) = app_state(cx).store.load_index_repaired();
         Notes {
-            index: app_state(cx).store.load_index(),
-            dirty: false,
+            index,
+            dirty: repaired,
             save_task: None,
+            trashing: Vec::new(),
         }
     }
 
@@ -132,10 +138,26 @@ impl Notes {
         } else {
             (state.store.plain_path(id), "txt")
         };
-        state
-            .writer
-            .rename(from, state.store.trash_path(id, ext, now));
+        let to = state.store.trash_path(id, ext, now);
+        state.writer.rename(from.clone(), to.clone());
+        self.trashing.push((from, to));
         self.changed(cx);
+    }
+
+    /// Re-queues moves to the trash that failed; forgets the ones that are done.
+    pub fn retry_trash(&mut self, cx: &mut Context<Self>) {
+        let writer = app_state(cx).writer.clone();
+        let failures = writer.failures();
+        self.trashing.retain(|(from, to)| {
+            if writer.pending(from) {
+                return true;
+            }
+            if failures.iter().any(|(p, _)| p == from) {
+                writer.rename(from.clone(), to.clone());
+                return true;
+            }
+            false
+        });
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {

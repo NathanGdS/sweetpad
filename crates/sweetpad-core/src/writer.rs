@@ -5,14 +5,14 @@
 //! still being saved), and the app can wait for everything to reach disk before quitting.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::fsio::atomic_write;
+use crate::fsio::{atomic_write, wipe_file};
 
 #[derive(Debug)]
 enum Op {
@@ -59,10 +59,10 @@ impl Op {
         match self {
             Op::Write(path, bytes) | Op::WriteNotify(path, bytes, _) => atomic_write(path, bytes),
             Op::Remove(path) => ignore_missing(fs::remove_file(path)),
-            Op::WipeAndRemove(path) => ignore_missing(wipe_and_remove(path)),
+            Op::WipeAndRemove(path) => ignore_missing(wipe_file(path)),
             Op::WriteThenWipe(dst, bytes, src) => {
                 atomic_write(dst, bytes)?;
-                ignore_missing(wipe_and_remove(src))
+                ignore_missing(wipe_file(src))
             }
             Op::Rename(from, to) => {
                 if !from.exists() {
@@ -285,22 +285,6 @@ fn worker_loop(shared: &Shared) {
         state.running.clear();
         shared.changed.notify_all();
     }
-}
-
-fn wipe_and_remove(path: &Path) -> io::Result<()> {
-    let len = fs::metadata(path)?.len();
-    {
-        let mut file = OpenOptions::new().write(true).open(path)?;
-        let zeros = vec![0u8; 64 * 1024];
-        let mut left = len;
-        while left > 0 {
-            let n = left.min(zeros.len() as u64) as usize;
-            file.write_all(&zeros[..n])?;
-            left -= n as u64;
-        }
-        file.sync_all()?;
-    }
-    fs::remove_file(path)
 }
 
 fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
