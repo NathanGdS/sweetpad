@@ -15,8 +15,8 @@ use super::menu::{Menu, MenuEvent, MenuItem};
 use super::quick_switcher::{QuickSwitcher, QuickSwitcherEvent};
 use super::{UI_FONT, UI_TEXT_SIZE, editor_style, sidebar, status_bar, tab_bar};
 use crate::actions::{
-    CloseTab, DeleteNote, NewNote, NextTab, PrevTab, QuickSwitch, ToggleMenu, ToggleSidebar,
-    ToggleWordWrap, ZoomIn, ZoomOut, ZoomReset,
+    CloseTab, DeleteNote, NewNote, NextTab, OpenFile, PrevTab, QuickSwitch, Save, SaveAs,
+    ToggleMenu, ToggleSidebar, ToggleWordWrap, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::app_state::{AppState, app_state};
 use crate::document::{Document, DocumentEvent};
@@ -42,6 +42,8 @@ pub struct Workspace {
     pub(crate) find_bar: Option<(Entity<FindBar>, Subscription)>,
     /// The last find query, for F3 with the bar closed.
     last_query: String,
+    /// Temporary status bar message (file errors or protection hints).
+    file_notice: Option<String>,
     /// The active note's last write failed.
     save_failed: bool,
     /// Poll ticks each open note has been failing for (retry every other tick).
@@ -83,6 +85,7 @@ impl Workspace {
             dialog: None,
             find_bar: None,
             last_query: String::new(),
+            file_notice: None,
             save_failed: false,
             failing_ticks: Default::default(),
             _save_poll: Task::ready(()),
@@ -225,10 +228,24 @@ impl Workspace {
         }
     }
 
-    /// "Not saved — retrying" while the active note's last write failed.
+    /// "Not saved — retrying" while the active note's last write failed, or the latest file
+    /// notice.
     pub fn save_notice(&self, _: &gpui::App) -> Option<String> {
-        self.save_failed
-            .then(|| "Not saved \u{2014} retrying".to_string())
+        if self.save_failed {
+            return Some("Not saved \u{2014} retrying".to_string());
+        }
+        self.file_notice.clone()
+    }
+
+    /// Linked file path of the active note, if any.
+    pub fn active_linked_path(&self, cx: &gpui::App) -> Option<String> {
+        let doc = self.active_document()?;
+        let id = &doc.read(cx).note;
+        self.notes
+            .read(cx)
+            .get(id)
+            .and_then(|m| m.linked_path.as_ref())
+            .map(|p| p.to_string_lossy().into_owned())
     }
 
     /// Runs every `SAVE_POLL`: retries failed notes every other tick and updates the notice.
@@ -446,6 +463,17 @@ impl Workspace {
             "Turn on word wrap"
         };
         let no_note = self.active_document().is_none().then_some("No note open");
+        let is_protected = self
+            .active_document()
+            .and_then(|d| self.notes.read(cx).get(&d.read(cx).note))
+            .is_some_and(|m| m.protected);
+        let save_disabled = if no_note.is_some() {
+            no_note
+        } else if is_protected {
+            Some("Remove protection to save as a text file")
+        } else {
+            None
+        };
         vec![
             MenuItem {
                 id: "new-note",
@@ -453,6 +481,27 @@ impl Workspace {
                 shortcut: Some("Ctrl+N"),
                 action: Box::new(NewNote),
                 disabled: None,
+            },
+            MenuItem {
+                id: "open-file",
+                label: "Open\u{2026}".into(),
+                shortcut: Some("Ctrl+O"),
+                action: Box::new(OpenFile),
+                disabled: None,
+            },
+            MenuItem {
+                id: "save",
+                label: "Save".into(),
+                shortcut: Some("Ctrl+S"),
+                action: Box::new(Save),
+                disabled: save_disabled,
+            },
+            MenuItem {
+                id: "save-as",
+                label: "Save As\u{2026}".into(),
+                shortcut: Some("Ctrl+Shift+S"),
+                action: Box::new(SaveAs),
+                disabled: save_disabled,
             },
             MenuItem {
                 id: "word-wrap",
@@ -530,6 +579,203 @@ impl Workspace {
 
     fn on_delete_note(&mut self, _: &DeleteNote, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_delete_active(window, cx);
+    }
+
+    /// Prompts for a text file and opens it in a tab (or focuses the tab already linked to it).
+    pub fn open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = crate::files::pick_open(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Some(path)) = rx.await else {
+                return;
+            };
+            let existing = this
+                .read_with(cx, |ws, cx| {
+                    ws.notes
+                        .read(cx)
+                        .find_by_linked_path(&path)
+                        .map(|m| m.id.clone())
+                })
+                .ok()
+                .flatten();
+            if let Some(id) = existing {
+                this.update_in(cx, |ws, window, cx| {
+                    ws.file_notice = None;
+                    ws.open_note(&id, window, cx);
+                })
+                .ok();
+                return;
+            }
+            let read_path = path.clone();
+            let read = cx
+                .background_spawn(
+                    async move { sweetpad_core::textfile::read_text_file(&read_path) },
+                )
+                .await;
+            this.update_in(cx, |ws, window, cx| match read {
+                Ok(file) => {
+                    ws.file_notice = None;
+                    let id = ws
+                        .notes
+                        .update(cx, |notes, cx| notes.create_linked(path, &file, cx));
+                    let doc = ws.new_document(id.clone(), &file.content, cx);
+                    doc.update(cx, |doc, cx| {
+                        doc.ever_edited = true;
+                        doc.write(cx);
+                    });
+                    ws.insert_tab(doc, window, cx);
+                }
+                Err(e) => {
+                    ws.file_notice = Some(e.to_string());
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Writes the active note to its linked file, or opens Save As if unlinked or missing.
+    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_document().cloned() else {
+            return;
+        };
+        let id = doc.read(cx).note.clone();
+        let Some(meta) = self.notes.read(cx).get(&id).cloned() else {
+            return;
+        };
+        if meta.protected {
+            self.file_notice = Some("Remove protection to save as a text file".into());
+            cx.notify();
+            return;
+        }
+        let Some(path) = meta.linked_path.clone() else {
+            self.save_as(window, cx);
+            return;
+        };
+        if !path.exists() {
+            self.save_as(window, cx);
+            return;
+        }
+        if let Some(stamp) = &meta.file_stamp
+            && sweetpad_core::textfile::changed_on_disk(&path, stamp)
+        {
+            let dialog = cx.new(|cx| {
+                ConfirmDialog::new(
+                    "File changed on disk",
+                    "The file changed on disk. Overwrite it?",
+                    "Overwrite",
+                    true,
+                    window,
+                    cx,
+                )
+            });
+            let line_ending = meta.line_ending;
+            let sub = cx.subscribe_in(&dialog, window, move |ws, _, event, window, cx| {
+                ws.dialog = None;
+                match event {
+                    DialogEvent::Confirmed => {
+                        ws.write_linked_file(doc.clone(), path.clone(), line_ending, cx);
+                        ws.focus_active(window, cx);
+                    }
+                    DialogEvent::Cancelled => ws.focus_active(window, cx),
+                }
+                cx.notify();
+            });
+            self.dialog = Some((dialog, sub));
+            cx.notify();
+            return;
+        }
+        self.write_linked_file(doc, path, meta.line_ending, cx);
+    }
+
+    /// Prompts for a `.txt` path, writes the active note with CRLF and links it.
+    pub fn save_as(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_document().cloned() else {
+            return;
+        };
+        let (id, title) = {
+            let doc = doc.read(cx);
+            (doc.note.clone(), doc.title(cx).to_string())
+        };
+        let Some(meta) = self.notes.read(cx).get(&id).cloned() else {
+            return;
+        };
+        if meta.protected {
+            self.file_notice = Some("Remove protection to save as a text file".into());
+            cx.notify();
+            return;
+        }
+        let dir = meta
+            .linked_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| app_state(cx).store.root().to_path_buf());
+        let suggested = crate::files::suggested_filename(&title);
+        let rx = crate::files::pick_save(&dir, &suggested, cx);
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(path)) = rx.await else {
+                return;
+            };
+            this.update(cx, |ws, cx| {
+                ws.write_linked_file(doc, path, sweetpad_core::note::LineEnding::Crlf, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn write_linked_file(
+        &mut self,
+        doc: Entity<Document>,
+        path: std::path::PathBuf,
+        line_ending: sweetpad_core::note::LineEnding,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, content) = {
+            let doc = doc.read(cx);
+            (doc.note.clone(), doc.editor.read(cx).text().to_string())
+        };
+        let write_path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    sweetpad_core::textfile::write_text_file(&write_path, &content, line_ending)
+                })
+                .await;
+            this.update(cx, |ws, cx| match res {
+                Ok(stamp) => {
+                    ws.file_notice = None;
+                    ws.notes.update(cx, |notes, cx| {
+                        notes.update_meta(&id, cx, |m| {
+                            m.linked_path = Some(path);
+                            m.line_ending = line_ending;
+                            m.file_stamp = Some(stamp);
+                            m.file_dirty = false;
+                        });
+                    });
+                    cx.notify();
+                }
+                Err(e) => {
+                    ws.file_notice = Some(format!("Couldn't save the file: {e}"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn on_open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_file(window, cx);
+    }
+
+    fn on_save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        self.save(window, cx);
+    }
+
+    fn on_save_as(&mut self, _: &SaveAs, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_as(window, cx);
     }
 
     /// Opens the find bar (or refocuses it), prefilled with a one-line selection.
@@ -711,6 +957,7 @@ impl Workspace {
         });
         let edited = cx.subscribe(&doc, |ws, doc, event, cx| match event {
             DocumentEvent::Edited => {
+                ws.file_notice = None;
                 let (id, title) = {
                     let doc = doc.read(cx);
                     (doc.note.clone(), doc.title(cx).to_string())
@@ -860,18 +1107,23 @@ impl Render for Workspace {
         }
         let recents = self.recents.len();
         let c = cx.theme().colors.clone();
+        let notes_ref = self.notes.read(cx);
         let tabs = self
             .tabs
             .iter()
-            .map(|doc| tab_bar::TabInfo {
-                title: doc.read(cx).title(cx),
-                protected: false,
-                dirty: false,
+            .map(|doc| {
+                let d = doc.read(cx);
+                let meta = notes_ref.get(&d.note);
+                tab_bar::TabInfo {
+                    title: d.title(cx),
+                    protected: meta.is_some_and(|m| m.protected),
+                    dirty: meta.is_some_and(|m| m.linked_path.is_some() && m.file_dirty),
+                }
             })
             .collect();
         let status = status_bar::StatusBar {
             position: SharedString::from(self.status_text(cx)),
-            path: None,
+            path: self.active_linked_path(cx).map(SharedString::from),
             notice: self.save_notice(cx).map(SharedString::from),
         };
         div()
@@ -879,6 +1131,9 @@ impl Render for Workspace {
             .relative()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_new_note))
+            .on_action(cx.listener(Self::on_open_file))
+            .on_action(cx.listener(Self::on_save))
+            .on_action(cx.listener(Self::on_save_as))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
@@ -1494,7 +1749,9 @@ mod tests {
         let (ws, cx) = workspace(cx);
         cx.simulate_input("x");
         click(cx, "menu-button");
-        cx.simulate_keystrokes("down down"); // stops at the last item: Delete note
+        for _ in 0..10 {
+            cx.simulate_keystrokes("down"); // stops at the last item: Delete note
+        }
         cx.simulate_keystrokes("enter");
         assert!(dialog_open(&ws, cx));
         cx.simulate_keystrokes("escape");

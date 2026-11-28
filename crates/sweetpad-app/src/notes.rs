@@ -1,9 +1,13 @@
 //! Every note's metadata (the index) as an entity. Each change is queued to `index.json`
 //! through the disk writer.
 
+use std::path::Path;
+
 use gpui::{App, Context, EventEmitter, Task};
 use sweetpad_core::ids::NoteId;
 use sweetpad_core::index::{Index, NoteMeta};
+use sweetpad_core::note::title_from_content;
+use sweetpad_core::textfile::TextFile;
 
 use crate::app_state::app_state;
 use crate::persistence::AUTOSAVE_DEBOUNCE;
@@ -40,6 +44,30 @@ impl Notes {
         self.index.get(id)
     }
 
+    /// The note linked to `path`, if any (case-insensitive on Windows).
+    pub fn find_by_linked_path(&self, path: &Path) -> Option<&NoteMeta> {
+        self.index.find_by_linked_path(path)
+    }
+
+    /// Creates a note seeded from an external text file and linked to `path`.
+    pub fn create_linked(
+        &mut self,
+        path: std::path::PathBuf,
+        file: &TextFile,
+        cx: &mut Context<Self>,
+    ) -> NoteId {
+        let id = NoteId::generate();
+        let now = app_state(cx).now();
+        let mut meta = NoteMeta::new(id.clone(), now, Some(title_from_content(&file.content)));
+        meta.linked_path = Some(path);
+        meta.line_ending = file.line_ending;
+        meta.file_stamp = Some(file.stamp);
+        meta.file_dirty = false;
+        self.index.upsert(meta);
+        self.changed(cx);
+        id
+    }
+
     /// Newest first.
     pub fn recents(&self) -> Vec<NoteMeta> {
         self.index.recents().into_iter().cloned().collect()
@@ -55,13 +83,16 @@ impl Notes {
     }
 
     /// The note was edited: bump `updated` and refresh the title (never stored for
-    /// protected notes).
+    /// protected notes). If the note is linked to a file, marks `file_dirty = true`.
     pub fn touch(&mut self, id: &NoteId, title: Option<String>, cx: &mut Context<Self>) {
         let now = app_state(cx).now();
         if let Some(meta) = self.index.get_mut(id) {
             meta.updated = now;
             if !meta.protected {
                 meta.title = title;
+            }
+            if meta.linked_path.is_some() {
+                meta.file_dirty = true;
             }
             self.changed(cx);
         }

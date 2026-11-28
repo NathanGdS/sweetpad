@@ -4,6 +4,7 @@ pub mod actions;
 pub mod app_state;
 pub mod document;
 pub mod editor;
+pub mod files;
 pub mod keymap;
 pub mod logging;
 pub mod notes;
