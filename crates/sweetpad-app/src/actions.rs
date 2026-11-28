@@ -1,6 +1,14 @@
 //! Keyboard intents. Key bindings live in `keymap.rs`.
 
-use gpui::actions;
+use gpui::{Action, actions};
+
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = theme, no_json)]
+pub struct SelectTheme {
+    pub id: String,
+}
+
+actions!(plugins, [ReloadPlugins, OpenPluginsFolder]);
 
 actions!(
     editor,

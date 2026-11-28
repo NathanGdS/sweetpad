@@ -15,8 +15,9 @@ use super::menu::{Menu, MenuEvent, MenuItem};
 use super::quick_switcher::{QuickSwitcher, QuickSwitcherEvent};
 use super::{UI_FONT, UI_TEXT_SIZE, editor_style, sidebar, status_bar, tab_bar};
 use crate::actions::{
-    CloseTab, DeleteNote, NewNote, NextTab, OpenFile, PrevTab, QuickSwitch, Save, SaveAs,
-    ToggleMenu, ToggleSidebar, ToggleWordWrap, ZoomIn, ZoomOut, ZoomReset,
+    CloseTab, DeleteNote, NewNote, NextTab, OpenFile, OpenPluginsFolder, PrevTab, QuickSwitch,
+    ReloadPlugins, Save, SaveAs, SelectTheme, ToggleMenu, ToggleSidebar, ToggleWordWrap, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 use crate::app_state::{AppState, app_state};
 use crate::document::{Document, DocumentEvent};
@@ -99,6 +100,13 @@ impl Workspace {
         ws.restore(session, window, cx);
         if ws.tabs.is_empty() {
             ws.new_note(window, cx);
+        }
+        if app_state(cx).settings.theme.is_none() {
+            let id = sweetpad_core::theme::builtin_for(crate::theme::os_appearance(cx)).id;
+            crate::theme::set_theme(&id, cx);
+            let state = cx.global_mut::<AppState>();
+            state.settings.theme = Some(id);
+            state.save_settings();
         }
         let bounds_changed = cx.observe_window_bounds(window, |ws, window, cx| {
             ws.window_state = Some(crate::persistence::window_state(window.window_bounds()));
@@ -462,62 +470,113 @@ impl Workspace {
         } else {
             "Turn on word wrap"
         };
-        let no_note = self.active_document().is_none().then_some("No note open");
+        let no_note = self
+            .active_document()
+            .is_none()
+            .then_some(SharedString::from("No note open"));
         let is_protected = self
             .active_document()
             .and_then(|d| self.notes.read(cx).get(&d.read(cx).note))
             .is_some_and(|m| m.protected);
         let save_disabled = if no_note.is_some() {
-            no_note
+            no_note.clone()
         } else if is_protected {
-            Some("Remove protection to save as a text file")
+            Some(SharedString::from(
+                "Remove protection to save as a text file",
+            ))
         } else {
             None
         };
-        vec![
+        let mut items = vec![
             MenuItem {
-                id: "new-note",
+                id: "new-note".into(),
                 label: "New note".into(),
                 shortcut: Some("Ctrl+N"),
                 action: Box::new(NewNote),
                 disabled: None,
             },
             MenuItem {
-                id: "open-file",
+                id: "open-file".into(),
                 label: "Open\u{2026}".into(),
                 shortcut: Some("Ctrl+O"),
                 action: Box::new(OpenFile),
                 disabled: None,
             },
             MenuItem {
-                id: "save",
+                id: "save".into(),
                 label: "Save".into(),
                 shortcut: Some("Ctrl+S"),
                 action: Box::new(Save),
-                disabled: save_disabled,
+                disabled: save_disabled.clone(),
             },
             MenuItem {
-                id: "save-as",
+                id: "save-as".into(),
                 label: "Save As\u{2026}".into(),
                 shortcut: Some("Ctrl+Shift+S"),
                 action: Box::new(SaveAs),
                 disabled: save_disabled,
             },
             MenuItem {
-                id: "word-wrap",
+                id: "word-wrap".into(),
                 label: wrap_label.into(),
                 shortcut: Some("Alt+Z"),
                 action: Box::new(ToggleWordWrap),
                 disabled: None,
             },
-            MenuItem {
-                id: "delete-note",
-                label: "Delete note".into(),
+        ];
+        let active_theme = cx.theme().id.clone();
+        for theme in cx.global::<crate::theme::ThemeRegistry>().all() {
+            let checked = if theme.id == active_theme {
+                " \u{2713}"
+            } else {
+                ""
+            };
+            items.push(MenuItem {
+                id: format!("theme-{}", theme.id).into(),
+                label: format!("Theme: {}{checked}", theme.name).into(),
                 shortcut: None,
-                action: Box::new(DeleteNote),
-                disabled: no_note,
-            },
-        ]
+                action: Box::new(SelectTheme {
+                    id: theme.id.clone(),
+                }),
+                disabled: None,
+            });
+        }
+        items.push(MenuItem {
+            id: "reload-plugins".into(),
+            label: "Reload plugins".into(),
+            shortcut: None,
+            action: Box::new(ReloadPlugins),
+            disabled: None,
+        });
+        items.push(MenuItem {
+            id: "open-plugins-folder".into(),
+            label: "Open plugins folder".into(),
+            shortcut: None,
+            action: Box::new(OpenPluginsFolder),
+            disabled: None,
+        });
+        for (ix, err) in cx
+            .global::<crate::theme::ThemeRegistry>()
+            .errors()
+            .iter()
+            .enumerate()
+        {
+            items.push(MenuItem {
+                id: format!("plugin-error-{ix}").into(),
+                label: "Plugin error".into(),
+                shortcut: None,
+                action: Box::new(gpui::NoAction),
+                disabled: Some(crate::theme::format_plugin_error(err).into()),
+            });
+        }
+        items.push(MenuItem {
+            id: "delete-note".into(),
+            label: "Delete note".into(),
+            shortcut: None,
+            action: Box::new(DeleteNote),
+            disabled: no_note,
+        });
+        items
     }
 
     /// Opens the `⋯` menu, or closes it if it is open.
@@ -776,6 +835,37 @@ impl Workspace {
 
     fn on_save_as(&mut self, _: &SaveAs, window: &mut Window, cx: &mut Context<Self>) {
         self.save_as(window, cx);
+    }
+
+    pub fn select_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+        crate::theme::set_theme(id, cx);
+        let applied = cx.theme().id.clone();
+        let state = cx.global_mut::<AppState>();
+        state.settings.theme = Some(applied);
+        state.save_settings();
+        cx.notify();
+    }
+
+    fn on_select_theme(&mut self, action: &SelectTheme, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_theme(&action.id, cx);
+    }
+
+    fn on_reload_plugins(&mut self, _: &ReloadPlugins, _: &mut Window, cx: &mut Context<Self>) {
+        crate::theme::scan_plugins_async(cx);
+    }
+
+    fn on_open_plugins_folder(
+        &mut self,
+        _: &OpenPluginsFolder,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dir = app_state(cx).store.plugins_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            log::warn!("can't create plugins folder {}: {e}", dir.display());
+            return;
+        }
+        cx.open_with_system(&dir);
     }
 
     /// Opens the find bar (or refocuses it), prefilled with a one-line selection.
@@ -1134,6 +1224,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_open_file))
             .on_action(cx.listener(Self::on_save))
             .on_action(cx.listener(Self::on_save_as))
+            .on_action(cx.listener(Self::on_select_theme))
+            .on_action(cx.listener(Self::on_reload_plugins))
+            .on_action(cx.listener(Self::on_open_plugins_folder))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
