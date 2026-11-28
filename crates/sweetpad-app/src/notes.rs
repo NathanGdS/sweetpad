@@ -151,11 +151,20 @@ impl Notes {
     /// Queues `index.json` now if it changed.
     pub fn flush(&mut self, cx: &mut Context<Self>) {
         self.save_task = None;
-        if !self.dirty {
+        let state = app_state(cx);
+        let index_path = state.store.index_path();
+        // A failed write is retried even without new changes.
+        let failed = || {
+            state
+                .writer
+                .failures()
+                .iter()
+                .any(|(p, _)| *p == index_path)
+        };
+        if !self.dirty && !failed() {
             return;
         }
         self.dirty = false;
-        let state = app_state(cx);
         match serde_json::to_vec_pretty(&self.index) {
             Ok(bytes) => state.writer.write(state.store.index_path(), bytes),
             Err(e) => log::error!("can't serialize the index: {e}"),

@@ -109,6 +109,12 @@ pub fn flush_all(cx: &mut App) -> bool {
     done
 }
 
+/// Flushes everything and reports whether it all reached the disk (no write still
+/// queued or failed).
+pub fn flush_and_check(cx: &mut App) -> bool {
+    flush_all(cx) && app_state(cx).writer.failures().is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +264,126 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "precious");
         advance(cx, 1000);
         assert_eq!(ws.read_with(cx, |ws, cx| ws.save_notice(cx)), None);
+    }
+
+    /// Makes every note write fail (a file where notes/ should be), types `text` and
+    /// lets the autosave fail. Returns the blocker to remove later.
+    fn failing_note(dir: &tempfile::TempDir, text: &str, cx: &mut VisualTestContext) -> PathBuf {
+        let notes_dir = Store::new(dir.path().to_path_buf()).notes_dir();
+        std::fs::write(&notes_dir, b"").unwrap();
+        cx.simulate_input(text);
+        advance(cx, 501);
+        wait_writes(cx);
+        notes_dir
+    }
+
+    #[gpui::test]
+    fn flush_retries_a_failed_note_without_new_edits(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        let blocker = failing_note(&dir, "precious", cx);
+        let path = note_path(&ws, 0, cx);
+        std::fs::remove_file(&blocker).unwrap();
+
+        cx.update(|_, cx| assert!(flush_all(cx)));
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "precious");
+    }
+
+    #[gpui::test]
+    fn closing_a_tab_keeps_retrying_a_failed_save(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        let blocker = failing_note(&dir, "precious", cx);
+        let path = note_path(&ws, 0, cx);
+        cx.simulate_keystrokes("ctrl-w");
+        cx.run_until_parked();
+        assert!(ws.read_with(cx, |ws, _| ws.tabs.is_empty()));
+        std::fs::remove_file(&blocker).unwrap();
+
+        for _ in 0..2 {
+            advance(cx, 1000);
+            wait_writes(cx);
+        }
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "precious");
+    }
+
+    #[gpui::test]
+    fn reopening_a_closed_unsaved_note_shows_its_latest_text(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        let _blocker = failing_note(&dir, "not on disk yet", cx);
+        let id = ws.read_with(cx, |ws, cx| ws.tabs[0].read(cx).note.clone());
+        cx.simulate_keystrokes("ctrl-w");
+        cx.run_until_parked();
+
+        ws.update_in(cx, |ws, window, cx| ws.open_note(&id, window, cx));
+
+        let text = ws.read_with(cx, |ws, cx| {
+            ws.tabs[0].read(cx).editor.read(cx).text().to_string()
+        });
+        assert_eq!(text, "not on disk yet");
+    }
+
+    /// Blocks `file` with a folder while a note is typed, then unblocks it and lets the
+    /// save checks run; returns the file's text.
+    fn retried_after_failing(file: PathBuf, cx: &mut VisualTestContext) -> String {
+        std::fs::create_dir(&file).unwrap();
+        cx.simulate_input("kept");
+        advance(cx, 501);
+        wait_writes(cx);
+        let failed = cx.update(|_, cx| crate::app_state::app_state(cx).writer.failures());
+        assert!(failed.iter().any(|(p, _)| *p == file), "{failed:?}");
+        std::fs::remove_dir(&file).unwrap();
+        for _ in 0..2 {
+            advance(cx, 1000);
+            wait_writes(cx);
+        }
+        std::fs::read_to_string(&file).expect("written on a later try")
+    }
+
+    #[gpui::test]
+    fn failed_index_write_is_retried(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        let id = ws.read_with(cx, |ws, cx| ws.tabs[0].read(cx).note.clone());
+        let index = Store::new(dir.path().to_path_buf()).index_path();
+        let text = retried_after_failing(index, cx);
+        assert!(text.contains(id.as_str()), "{text}");
+    }
+
+    #[gpui::test]
+    fn failed_session_write_is_retried(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (ws, cx) = workspace(cx);
+        let id = ws.read_with(cx, |ws, cx| ws.tabs[0].read(cx).note.clone());
+        let session = Store::new(dir.path().to_path_buf()).session_path();
+        let text = retried_after_failing(session, cx);
+        assert!(text.contains(id.as_str()), "{text}");
+    }
+
+    #[gpui::test]
+    fn closing_window_with_unsaved_notes_asks_first(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        let (_ws, cx) = workspace(cx);
+        let _blocker = failing_note(&dir, "precious", cx);
+
+        assert!(!cx.simulate_close(), "the window stays open");
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("dialog-confirm").expect("asks first");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(cx.windows().is_empty(), "Close anyway closes the window");
+    }
+
+    #[gpui::test]
+    fn closing_window_with_everything_saved_just_closes(cx: &mut TestAppContext) {
+        let _dir = test_support::init(cx);
+        let (_ws, cx) = workspace(cx);
+        cx.simulate_input("saved");
+        assert!(cx.simulate_close());
     }
 
     fn titles(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {

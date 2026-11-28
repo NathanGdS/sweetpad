@@ -54,6 +54,11 @@ pub struct Workspace {
     save_failed: bool,
     /// Poll ticks each open note has been failing for (retry every other tick).
     failing_ticks: std::collections::HashMap<NoteId, u32>,
+    /// Closed tabs whose last write is still queued or failed: kept so the text is
+    /// retried (and reused if the note is reopened) until it is on disk.
+    closed: Vec<Entity<Document>>,
+    /// Poll ticks the index or session file has been failing for.
+    failing_meta_ticks: u32,
     _save_poll: Task<()>,
     /// Last known window placement, for the session file.
     window_state: Option<WindowState>,
@@ -101,6 +106,8 @@ impl Workspace {
             file_notice: None,
             save_failed: false,
             failing_ticks: Default::default(),
+            closed: Vec::new(),
+            failing_meta_ticks: 0,
             _save_poll: Task::ready(()),
             window_state: Some(crate::persistence::window_state(window.window_bounds())),
             session_task: None,
@@ -126,9 +133,14 @@ impl Workspace {
         });
         ws._subscriptions.push(bounds_changed);
         crate::persistence::register(&cx.entity(), cx);
-        window.on_window_should_close(cx, |_, cx| {
-            crate::persistence::flush_all(cx);
-            true
+        let this = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            if crate::persistence::flush_and_check(cx) {
+                return true;
+            }
+            // Something isn't on disk: ask instead of losing it silently.
+            this.update(cx, |ws, cx| ws.confirm_close(window, cx))
+                .is_err()
         });
         ws._save_poll = cx.spawn(async move |this, cx| {
             loop {
@@ -145,7 +157,7 @@ impl Workspace {
 
     /// Queues every open note, the index and the session for writing now.
     pub fn flush(&mut self, cx: &mut Context<Self>) {
-        for doc in &self.tabs {
+        for doc in self.tabs.iter().chain(&self.closed) {
             doc.update(cx, |doc, cx| doc.flush(cx));
         }
         self.notes.update(cx, |notes, cx| notes.flush(cx));
@@ -280,9 +292,16 @@ impl Workspace {
 
     /// Runs every `SAVE_POLL`: retries failed notes every other tick and updates the notice.
     fn check_saves(&mut self, cx: &mut Context<Self>) {
-        let failures = app_state(cx).writer.failures();
+        let writer = app_state(cx).writer.clone();
+        let failures = writer.failures();
         let mut ticks = std::mem::take(&mut self.failing_ticks);
-        for doc in self.tabs.clone() {
+        for doc in self
+            .tabs
+            .iter()
+            .chain(&self.closed)
+            .cloned()
+            .collect::<Vec<_>>()
+        {
             let (id, path) = {
                 let doc = doc.read(cx);
                 (doc.note.clone(), doc.path(cx))
@@ -296,6 +315,26 @@ impl Workspace {
             }
             self.failing_ticks.insert(id, n);
         }
+        let failed = |path: &std::path::Path| failures.iter().any(|(p, _)| p == path);
+        let state = app_state(cx);
+        let (index_path, session_path) = (state.store.index_path(), state.store.session_path());
+        if failed(&index_path) || failed(&session_path) {
+            self.failing_meta_ticks += 1;
+            if self.failing_meta_ticks.is_multiple_of(2) {
+                if failed(&index_path) {
+                    self.notes.update(cx, |notes, cx| notes.flush(cx));
+                }
+                if failed(&session_path) {
+                    self.save_session(cx);
+                }
+            }
+        } else {
+            self.failing_meta_ticks = 0;
+        }
+        self.closed.retain(|doc| {
+            let path = doc.read(cx).path(cx);
+            writer.pending(&path) || writer.failures().iter().any(|(p, _)| *p == path)
+        });
         let failed = self
             .active_document()
             .is_some_and(|doc| doc.read(cx).save_failed(cx));
@@ -333,6 +372,19 @@ impl Workspace {
     pub fn open_note(&mut self, id: &NoteId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ix) = self.tab_index(id, cx) {
             self.activate_tab(ix, window, cx);
+            return;
+        }
+        // Closed but not saved yet: its text is newer than the file.
+        if let Some(pos) = self.closed.iter().position(|d| d.read(cx).note == *id) {
+            let doc = self.closed.remove(pos);
+            // Same as a note read from disk: caret at the start.
+            let editor = doc.read(cx).editor.clone();
+            editor.update(cx, |e, cx| {
+                e.set_selection(sweetpad_core::selection::Selection::caret(0), cx);
+                e.set_scroll_y(gpui::px(0.), cx);
+            });
+            let doc = self.wire_document(doc, cx);
+            self.insert_tab(doc, window, cx);
             return;
         }
         let Some(meta) = self.notes.read(cx).get(id).cloned() else {
@@ -398,6 +450,9 @@ impl Workspace {
         };
         if untouched {
             self.notes.update(cx, |notes, cx| notes.discard(&id, cx));
+        } else if doc.read(cx).loaded {
+            // Dropped by the next save check once its write is on disk.
+            self.closed.push(doc);
         }
     }
 
@@ -408,6 +463,7 @@ impl Workspace {
         {
             doc.update(cx, |doc, _| doc.cancel_autosave());
         }
+        self.closed.retain(|d| d.read(cx).note != *id);
         self.notes.update(cx, |notes, cx| notes.delete(id, cx));
     }
 
@@ -657,6 +713,34 @@ impl Workspace {
         }
     }
 
+    /// Asked when the window is closing while a note isn't on disk (the disk is full or
+    /// the folder is blocked). Closing anyway loses what wasn't saved.
+    fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let dialog = cx.new(|cx| {
+            ConfirmDialog::new(
+                "Some changes aren't saved",
+                "SweetPad couldn't write them to disk and is still retrying. Closing now loses them.",
+                "Close anyway",
+                true,
+                window,
+                cx,
+            )
+        });
+        let sub = cx.subscribe_in(&dialog, window, |ws, _, event, window, cx| {
+            ws.dialog = None;
+            match event {
+                DialogEvent::Confirmed => window.remove_window(),
+                DialogEvent::Cancelled => ws.focus_active(window, cx),
+            }
+            cx.notify();
+        });
+        self.dialog = Some((dialog, sub));
+        cx.notify();
+    }
+
     /// Asks, then moves the active note to the trash.
     pub fn confirm_delete_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.active_document() else {
@@ -847,10 +931,17 @@ impl Workspace {
             (doc.note.clone(), doc.editor.read(cx).text().to_string())
         };
         let write_path = path.clone();
+        // Through the writer queue, so saves of one file land in the order they were made.
+        let done = app_state(cx).writer.write_notify(
+            path.clone(),
+            sweetpad_core::textfile::encode(&content, line_ending),
+        );
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
-                    sweetpad_core::textfile::write_text_file(&write_path, &content, line_ending)
+                    done.recv()
+                        .unwrap_or_else(|_| Err("the disk writer stopped".into()))?;
+                    sweetpad_core::textfile::file_stamp(&write_path).map_err(|e| e.to_string())
                 })
                 .await;
             this.update(cx, |ws, cx| match res {
@@ -1031,7 +1122,8 @@ impl Workspace {
         }
     }
 
-    /// Derives a key on a background thread, writes `.spad`, clears index title, wipes `.txt`.
+    /// Derives a key on a background thread, writes `.spad` (then wipes `.txt`), clears the
+    /// index title.
     fn protect_document(
         &mut self,
         doc: Entity<Document>,
@@ -1044,6 +1136,7 @@ impl Workspace {
             let d = doc.read(cx);
             (d.note.clone(), d.editor.read(cx).text().to_string())
         };
+        let sealed_text = text.clone();
         cx.spawn_in(window, async move |this, cx| {
             let derived = cx
                 .background_spawn(async move {
@@ -1062,8 +1155,9 @@ impl Workspace {
                             state.writer.clone(),
                         )
                     };
-                    // Order required by spec: write .spad -> update index -> wipe .txt.
-                    writer.write(sealed_path, sealed);
+                    // The .txt is wiped only once the .spad is on disk; if the app stops
+                    // between the two, loading keeps the newer file.
+                    writer.write_then_wipe(sealed_path, sealed, plain_path);
                     ws.notes.update(cx, |notes, cx| {
                         notes.update_meta(&id, cx, |m| {
                             m.protected = true;
@@ -1071,10 +1165,13 @@ impl Workspace {
                         });
                         notes.flush(cx);
                     });
-                    writer.wipe_and_remove(plain_path);
                     doc.update(cx, |doc, cx| {
                         doc.cancel_autosave();
                         doc.protection = Protection::Unlocked(key);
+                        // Typed while the key was derived: seal that too.
+                        if doc.editor.read(cx).text() != sealed_text {
+                            doc.write(cx);
+                        }
                         cx.notify();
                     });
                     ws.focus_active(window, cx);
@@ -1194,7 +1291,7 @@ impl Workspace {
                             state.writer.clone(),
                         )
                     };
-                    writer.write(plain_path, text.as_bytes().to_vec());
+                    writer.write_then_wipe(plain_path, text.as_bytes().to_vec(), sealed_path);
                     ws.notes.update(cx, |notes, cx| {
                         notes.update_meta(&id, cx, |m| {
                             m.protected = false;
@@ -1202,7 +1299,6 @@ impl Workspace {
                         });
                         notes.flush(cx);
                     });
-                    writer.wipe_and_remove(sealed_path);
                     doc.update(cx, |doc, cx| {
                         doc.cancel_autosave();
                         doc.protection = Protection::None;
@@ -2123,6 +2219,36 @@ mod tests {
         // Typing goes to the newly focused tab.
         cx.simulate_input("!");
         assert_eq!(open_titles(&ws, cx), ["a", "b!", "c"]);
+    }
+
+    #[gpui::test]
+    fn typing_while_protecting_is_sealed_too(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx);
+        cx.executor().allow_parking();
+        let store = sweetpad_core::store::Store::new(dir.path().to_path_buf());
+        let (ws, cx) = workspace(cx);
+        cx.simulate_input("before");
+        let doc = ws.read_with(cx, |ws, _| ws.tabs[0].clone());
+        let id = doc.read_with(cx, |d, _| d.note.clone());
+
+        ws.update_in(cx, |ws, window, cx| {
+            ws.protect_document(doc.clone(), "pw".into(), window, cx);
+            // Typed while the key is still being derived.
+            let editor = doc.read(cx).editor.clone();
+            editor.update(cx, |e, cx| {
+                e.replace_selection(" after", sweetpad_core::history::EditKind::Insert, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(crate::persistence::AUTOSAVE_DEBOUNCE * 2);
+        cx.run_until_parked();
+        cx.update(|_, cx| test_support::flush_app(cx));
+
+        let sealed = store.read_sealed(&id).unwrap();
+        let (text, _) = sweetpad_core::crypto::open("pw", &sealed).unwrap();
+        assert_eq!(text, "before after");
+        assert!(!store.plain_path(&id).exists(), "no plain copy left");
     }
 
     #[gpui::test]
