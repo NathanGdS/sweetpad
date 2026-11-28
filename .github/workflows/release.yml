@@ -38,14 +38,26 @@ jobs:
       - name: Build NSIS installer
         shell: bash
         run: |
-          if ! command -v makensis >/dev/null 2>&1; then
-            choco install nsis -y
+          choco install nsis -y
+
+          NSIS_PATH="/c/Program Files (x86)/NSIS/makensis.exe"
+
+          if [ ! -f "$NSIS_PATH" ]; then
+            echo "::error::NSIS executable not found"
+            exit 1
           fi
+
           mkdir -p dist-release
+
           setup="dist-release/sweetpad-${VERSION}-windows-amd64-setup.exe"
-          makensis -DVERSION="${VERSION}" -DSRC_EXE='..\target\release\sweetpad.exe' -DOUT_FILE="..\${setup}" installer/sweetpad.nsi
+
+          "$NSIS_PATH" \
+            -DVERSION="${VERSION}" \
+            -DSRC_EXE='../target/release/sweetpad.exe' \
+            -DOUT_FILE="../${setup}" \
+            installer/sweetpad.nsi
+
           cp target/release/sweetpad.exe "dist-release/sweetpad-${VERSION}-windows-amd64.exe"
-          ls -l dist-release
 
       - name: Sign installer and write latest.json
         shell: bash
