@@ -26,6 +26,9 @@ pub struct NoteMeta {
     /// None for protected notes: their title must never reach the disk in plain text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Set by renaming; shown instead of the first line. None for protected notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_path: Option<PathBuf>,
     #[serde(default)]
@@ -38,6 +41,14 @@ pub struct NoteMeta {
 }
 
 impl NoteMeta {
+    /// What the note is called: its name if it has a non-blank one, else its first line.
+    pub fn label(&self) -> Option<&str> {
+        self.name
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .or(self.title.as_deref())
+    }
+
     pub fn new(id: NoteId, now_ms: i64, title: Option<String>) -> NoteMeta {
         NoteMeta {
             id,
@@ -45,6 +56,7 @@ impl NoteMeta {
             updated: now_ms,
             protected: false,
             title,
+            name: None,
             linked_path: None,
             line_ending: LineEnding::default(),
             file_stamp: None,
@@ -59,13 +71,23 @@ fn index_version() -> u32 {
     INDEX_VERSION
 }
 
-/// Every note's metadata. Serialized as `{"version":1,"notes":[...]}`.
+/// A note in the trash: its metadata as it was, and when it was moved there (unix ms).
+/// Its file is `trash/<id>.<deleted_at>.<txt|spad>`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrashedNote {
+    pub meta: NoteMeta,
+    pub deleted_at: i64,
+}
+
+/// Every note's metadata. Serialized as `{"version":1,"notes":[...],"trash":[...]}`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Index {
     #[serde(default = "index_version")]
     version: u32,
     #[serde(default)]
     pub notes: Vec<NoteMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trash: Vec<TrashedNote>,
 }
 
 impl Index {
@@ -89,6 +111,40 @@ impl Index {
     pub fn remove(&mut self, id: &NoteId) -> Option<NoteMeta> {
         let pos = self.notes.iter().position(|m| &m.id == id)?;
         Some(self.notes.remove(pos))
+    }
+
+    /// Moves a note to the trash list. None if it isn't a note (or is already trashed).
+    pub fn trash_note(&mut self, id: &NoteId, now_ms: i64) -> Option<&TrashedNote> {
+        let meta = self.remove(id)?;
+        self.trash.push(TrashedNote {
+            meta,
+            deleted_at: now_ms,
+        });
+        self.trash.last()
+    }
+
+    /// Moves a trashed note back to the notes; returns its trash entry.
+    pub fn restore(&mut self, id: &NoteId) -> Option<TrashedNote> {
+        let trashed = self.forget_trashed(id)?;
+        self.upsert(trashed.meta.clone());
+        Some(trashed)
+    }
+
+    /// Drops a note from the trash list for good.
+    pub fn forget_trashed(&mut self, id: &NoteId) -> Option<TrashedNote> {
+        let pos = self.trash.iter().position(|t| &t.meta.id == id)?;
+        Some(self.trash.remove(pos))
+    }
+
+    /// The trash, most recently deleted first.
+    pub fn trashed(&self) -> Vec<&TrashedNote> {
+        let mut trash: Vec<&TrashedNote> = self.trash.iter().collect();
+        trash.sort_by(|a, b| {
+            b.deleted_at
+                .cmp(&a.deleted_at)
+                .then_with(|| b.meta.id.cmp(&a.meta.id))
+        });
+        trash
     }
 
     /// Notes by last edit, newest first (ties: newest id first).
@@ -157,6 +213,77 @@ mod tests {
         index.upsert(meta(A, 2));
         assert_eq!(index.notes.len(), 1);
         assert_eq!(index.get(&NoteId::parse(A).unwrap()).unwrap().updated, 2);
+    }
+
+    #[test]
+    fn label_prefers_the_name_over_the_first_line() {
+        let mut m = meta(A, 1);
+        assert_eq!(m.label(), Some("t1"));
+        m.name = Some("Groceries".into());
+        assert_eq!(m.label(), Some("Groceries"));
+        m.name = Some("  ".into());
+        assert_eq!(m.label(), Some("t1"), "a blank name doesn't count");
+    }
+
+    #[test]
+    fn trash_and_restore_move_the_entry() {
+        let mut index = Index::default();
+        index.upsert(meta(A, 1));
+        index.upsert(meta(B, 2));
+        let a = NoteId::parse(A).unwrap();
+
+        let trashed = index.trash_note(&a, 50).unwrap().clone();
+        assert_eq!(trashed.deleted_at, 50);
+        assert_eq!(trashed.meta.updated, 1);
+        assert!(index.get(&a).is_none(), "gone from the notes");
+        assert_eq!(index.trashed().len(), 1);
+        assert!(index.trash_note(&a, 60).is_none(), "already trashed");
+
+        let restored = index.restore(&a).unwrap();
+        assert_eq!(restored.deleted_at, 50);
+        assert!(index.get(&a).is_some());
+        assert!(index.trashed().is_empty());
+        assert!(index.restore(&a).is_none());
+    }
+
+    #[test]
+    fn trashed_is_newest_first_and_forget_drops_it() {
+        let mut index = Index::default();
+        index.upsert(meta(A, 1));
+        index.upsert(meta(B, 2));
+        index.upsert(meta(C, 3));
+        let [a, b, c] = [A, B, C].map(|s| NoteId::parse(s).unwrap());
+        index.trash_note(&a, 30);
+        index.trash_note(&b, 10);
+        index.trash_note(&c, 20);
+        let order: Vec<_> = index.trashed().iter().map(|t| t.meta.id.clone()).collect();
+        assert_eq!(order, vec![a.clone(), c.clone(), b.clone()]);
+
+        assert_eq!(index.forget_trashed(&c).unwrap().deleted_at, 20);
+        assert_eq!(index.trashed().len(), 2);
+        assert!(index.get(&c).is_none(), "forgetting doesn't restore");
+    }
+
+    #[test]
+    fn trash_and_name_round_trip_and_old_json_still_loads() {
+        let mut index = Index::default();
+        let mut m = meta(A, 1);
+        m.name = Some("Named".into());
+        index.upsert(m);
+        index.upsert(meta(B, 2));
+        index.trash_note(&NoteId::parse(B).unwrap(), 9);
+        let json = serde_json::to_string(&index).unwrap();
+        let back: Index = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, index);
+
+        let old = format!(r#"{{"version":1,"notes":[{{"id":"{A}","created":1,"updated":1}}]}}"#);
+        let old: Index = serde_json::from_str(&old).unwrap();
+        assert!(old.trashed().is_empty());
+        assert_eq!(old.notes[0].name, None);
+        assert!(
+            !serde_json::to_string(&old).unwrap().contains("trash"),
+            "an empty trash isn't written"
+        );
     }
 
     #[test]

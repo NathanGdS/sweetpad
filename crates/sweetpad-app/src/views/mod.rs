@@ -6,6 +6,7 @@ pub mod icons;
 pub mod menu;
 pub mod password_prompt;
 pub mod quick_switcher;
+pub mod rename_prompt;
 pub mod sidebar;
 pub mod status_bar;
 pub mod tab_bar;
@@ -15,6 +16,8 @@ pub mod workspace;
 
 #[cfg(test)]
 mod polish_tests;
+#[cfg(test)]
+mod trash_tests;
 
 use gpui::{App, Pixels, px};
 
