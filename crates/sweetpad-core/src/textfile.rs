@@ -70,12 +70,16 @@ pub fn write_text_file(
     content: &str,
     line_ending: LineEnding,
 ) -> io::Result<FileStamp> {
-    let text = match line_ending {
-        LineEnding::Lf => content.to_string(),
-        LineEnding::Crlf => content.replace('\n', "\r\n"),
-    };
-    atomic_write(path, text.as_bytes())?;
+    atomic_write(path, &encode(content, line_ending))?;
     file_stamp(path)
+}
+
+/// File bytes for `content` (with `\n` breaks) in the given line ending style.
+pub fn encode(content: &str, line_ending: LineEnding) -> Vec<u8> {
+    match line_ending {
+        LineEnding::Lf => content.as_bytes().to_vec(),
+        LineEnding::Crlf => content.replace('\n', "\r\n").into_bytes(),
+    }
 }
 
 pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
