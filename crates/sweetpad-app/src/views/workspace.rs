@@ -12,15 +12,16 @@ use sweetpad_core::settings::{DEFAULT_FONT_SIZE, Settings};
 use super::dialog::{ConfirmDialog, DialogEvent};
 use super::find_bar::{FindBar, FindBarEvent, FindNext, FindPrev, OpenFind};
 use super::menu::{Menu, MenuEvent, MenuItem};
+use super::password_prompt::{PasswordPrompt, PasswordPromptEvent, PromptKind};
 use super::quick_switcher::{QuickSwitcher, QuickSwitcherEvent};
-use super::{UI_FONT, UI_TEXT_SIZE, editor_style, sidebar, status_bar, tab_bar};
+use super::{UI_FONT, UI_TEXT_SIZE, editor_style, sidebar, status_bar, tab_bar, ui_input_style};
 use crate::actions::{
-    CloseTab, DeleteNote, NewNote, NextTab, OpenFile, OpenPluginsFolder, PrevTab, QuickSwitch,
-    ReloadPlugins, Save, SaveAs, SelectTheme, ToggleMenu, ToggleSidebar, ToggleWordWrap, ZoomIn,
-    ZoomOut, ZoomReset,
+    ChangePassword, CloseTab, DeleteNote, LockNote, NewNote, NextTab, OpenFile, OpenPluginsFolder,
+    PrevTab, ProtectNote, QuickSwitch, ReloadPlugins, Save, SaveAs, SelectTheme, ToggleMenu,
+    ToggleSidebar, ToggleWordWrap, UnprotectNote, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::app_state::{AppState, app_state};
-use crate::document::{Document, DocumentEvent};
+use crate::document::{Document, DocumentEvent, Protection};
 use crate::notes::Notes;
 use crate::theme::{ActiveTheme, hsla};
 
@@ -40,6 +41,7 @@ pub struct Workspace {
     pub(crate) quick_switcher: Option<(Entity<QuickSwitcher>, Subscription)>,
     pub(crate) menu: Option<(Entity<Menu>, Subscription)>,
     pub(crate) dialog: Option<(Entity<ConfirmDialog>, Subscription)>,
+    pub(crate) password_prompt: Option<(Entity<PasswordPrompt>, Subscription)>,
     pub(crate) find_bar: Option<(Entity<FindBar>, Subscription)>,
     /// The last find query, for F3 with the bar closed.
     last_query: String,
@@ -84,6 +86,7 @@ impl Workspace {
             quick_switcher: None,
             menu: None,
             dialog: None,
+            password_prompt: None,
             find_bar: None,
             last_query: String::new(),
             file_notice: None,
@@ -141,12 +144,22 @@ impl Workspace {
     }
 
     /// Reopens the session's tabs. Only the active tab's text is read now; the others
-    /// load in the background so the first frame is not delayed.
+    /// load in the background so the first frame is not delayed. Protected notes always
+    /// restore locked.
     fn restore(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
         let active = session.active.unwrap_or(0);
         let store = app_state(cx).store.clone();
         for (ix, tab) in session.tabs.into_iter().enumerate() {
             let note = tab.note.clone();
+            let is_protected = self.notes.read(cx).get(&note).is_some_and(|m| m.protected);
+            if is_protected {
+                let doc = self.new_locked_document(note, Some(tab), cx);
+                self.tabs.push(doc);
+                if ix == active {
+                    self.active = self.tabs.len() - 1;
+                }
+                continue;
+            }
             if ix == active {
                 match read_note(&store, &note) {
                     Ok(text) => {
@@ -313,7 +326,12 @@ impl Workspace {
             self.activate_tab(ix, window, cx);
             return;
         }
-        if self.notes.read(cx).get(id).is_none() {
+        let Some(meta) = self.notes.read(cx).get(id).cloned() else {
+            return;
+        };
+        if meta.protected {
+            let doc = self.new_locked_document(id.clone(), None, cx);
+            self.insert_tab(doc, window, cx);
             return;
         }
         let text = match app_state(cx).store.read_plain(id) {
@@ -327,6 +345,31 @@ impl Workspace {
         };
         let doc = self.new_document(id.clone(), &text, cx);
         self.insert_tab(doc, window, cx);
+    }
+
+    /// Real title of a protected note if it is currently open and unlocked in memory.
+    pub fn unlocked_title(&self, id: &NoteId, cx: &gpui::App) -> Option<SharedString> {
+        let doc = self.tabs.iter().find(|d| d.read(cx).note == *id)?;
+        let d = doc.read(cx);
+        matches!(d.protection, Protection::Unlocked(_)).then(|| d.title(cx))
+    }
+
+    /// Recents with in-memory titles populated for any currently unlocked protected note.
+    pub fn display_recents(&self, cx: &gpui::App) -> Vec<sweetpad_core::index::NoteMeta> {
+        self.notes
+            .read(cx)
+            .recents()
+            .into_iter()
+            .map(|mut m| {
+                if m.protected
+                    && let Some(t) = self.unlocked_title(&m.id, cx)
+                {
+                    m.protected = false;
+                    m.title = Some(t.to_string());
+                }
+                m
+            })
+            .collect()
     }
 
     fn tab_index(&self, id: &NoteId, cx: &gpui::App) -> Option<usize> {
@@ -441,7 +484,7 @@ impl Workspace {
             self.close_quick_switcher(window, cx);
             return;
         }
-        let notes = self.notes.read(cx).recents();
+        let notes = self.display_recents(cx);
         let switcher = cx.new(|cx| QuickSwitcher::new(notes, window, cx));
         let sub = cx.subscribe_in(&switcher, window, |ws, _, event, window, cx| match event {
             QuickSwitcherEvent::Open(id) => {
@@ -478,6 +521,9 @@ impl Workspace {
             .active_document()
             .and_then(|d| self.notes.read(cx).get(&d.read(cx).note))
             .is_some_and(|m| m.protected);
+        let is_locked = self
+            .active_document()
+            .is_some_and(|d| d.read(cx).protection.is_locked());
         let save_disabled = if no_note.is_some() {
             no_note.clone()
         } else if is_protected {
@@ -516,14 +562,47 @@ impl Workspace {
                 action: Box::new(SaveAs),
                 disabled: save_disabled,
             },
-            MenuItem {
-                id: "word-wrap".into(),
-                label: wrap_label.into(),
-                shortcut: Some("Alt+Z"),
-                action: Box::new(ToggleWordWrap),
-                disabled: None,
-            },
         ];
+        if !is_protected {
+            items.push(MenuItem {
+                id: "protect-note".into(),
+                label: "Protect note\u{2026}".into(),
+                shortcut: None,
+                action: Box::new(ProtectNote),
+                disabled: no_note.clone(),
+            });
+        } else {
+            if !is_locked {
+                items.push(MenuItem {
+                    id: "lock-note".into(),
+                    label: "Lock note".into(),
+                    shortcut: None,
+                    action: Box::new(LockNote),
+                    disabled: None,
+                });
+            }
+            items.push(MenuItem {
+                id: "change-password".into(),
+                label: "Change password\u{2026}".into(),
+                shortcut: None,
+                action: Box::new(ChangePassword),
+                disabled: None,
+            });
+            items.push(MenuItem {
+                id: "unprotect-note".into(),
+                label: "Remove protection\u{2026}".into(),
+                shortcut: None,
+                action: Box::new(UnprotectNote),
+                disabled: None,
+            });
+        }
+        items.push(MenuItem {
+            id: "word-wrap".into(),
+            label: wrap_label.into(),
+            shortcut: Some("Alt+Z"),
+            action: Box::new(ToggleWordWrap),
+            disabled: None,
+        });
         let active_theme = cx.theme().id.clone();
         for theme in cx.global::<crate::theme::ThemeRegistry>().all() {
             let checked = if theme.id == active_theme {
@@ -868,6 +947,374 @@ impl Workspace {
         cx.open_with_system(&dir);
     }
 
+    /// Opens the password modal for protecting the active plain note.
+    pub fn open_protect_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_document().cloned() else {
+            return;
+        };
+        if doc.read(cx).protection.is_protected() {
+            return;
+        }
+        let prompt = cx.new(|cx| PasswordPrompt::new(PromptKind::Protect, window, cx));
+        let sub = cx.subscribe_in(
+            &prompt,
+            window,
+            move |ws, _, event, window, cx| match event {
+                PasswordPromptEvent::Submitted { new_password, .. } => {
+                    let pw = new_password.clone();
+                    ws.password_prompt = None;
+                    ws.protect_document(doc.clone(), pw, window, cx);
+                    cx.notify();
+                }
+                PasswordPromptEvent::Cancelled => ws.close_password_prompt(window, cx),
+            },
+        );
+        self.password_prompt = Some((prompt, sub));
+        cx.notify();
+    }
+
+    /// Opens the password modal to remove protection from the active note.
+    pub fn open_unprotect_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_document().cloned() else {
+            return;
+        };
+        let id = doc.read(cx).note.clone();
+        if !self.notes.read(cx).get(&id).is_some_and(|m| m.protected) {
+            return;
+        }
+        let prompt = cx.new(|cx| PasswordPrompt::new(PromptKind::Unprotect, window, cx));
+        let sub = cx.subscribe_in(
+            &prompt,
+            window,
+            move |ws, prompt, event, window, cx| match event {
+                PasswordPromptEvent::Submitted { new_password, .. } => {
+                    let pw = new_password.clone();
+                    ws.unprotect_document(doc.clone(), prompt.clone(), pw, window, cx);
+                }
+                PasswordPromptEvent::Cancelled => ws.close_password_prompt(window, cx),
+            },
+        );
+        self.password_prompt = Some((prompt, sub));
+        cx.notify();
+    }
+
+    /// Opens the password modal to change the active protected note's password.
+    pub fn open_change_password_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_document().cloned() else {
+            return;
+        };
+        let id = doc.read(cx).note.clone();
+        if !self.notes.read(cx).get(&id).is_some_and(|m| m.protected) {
+            return;
+        }
+        let prompt = cx.new(|cx| PasswordPrompt::new(PromptKind::ChangePassword, window, cx));
+        let sub = cx.subscribe_in(
+            &prompt,
+            window,
+            move |ws, prompt, event, window, cx| match event {
+                PasswordPromptEvent::Submitted {
+                    current,
+                    new_password,
+                } => {
+                    let cur = current.clone().unwrap_or_default();
+                    let new_pw = new_password.clone();
+                    ws.change_document_password(
+                        doc.clone(),
+                        prompt.clone(),
+                        cur,
+                        new_pw,
+                        window,
+                        cx,
+                    );
+                }
+                PasswordPromptEvent::Cancelled => ws.close_password_prompt(window, cx),
+            },
+        );
+        self.password_prompt = Some((prompt, sub));
+        cx.notify();
+    }
+
+    fn close_password_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.password_prompt.take().is_some() {
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Derives a key on a background thread, writes `.spad`, clears index title, wipes `.txt`.
+    fn protect_document(
+        &mut self,
+        doc: Entity<Document>,
+        password: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let params = app_state(cx).kdf_params;
+        let (id, text) = {
+            let d = doc.read(cx);
+            (d.note.clone(), d.editor.read(cx).text().to_string())
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let derived = cx
+                .background_spawn(async move {
+                    let key = sweetpad_core::crypto::new_key(&password, params)?;
+                    let sealed = sweetpad_core::crypto::seal(&key, &text);
+                    Ok::<_, sweetpad_core::crypto::CryptoError>((key, sealed))
+                })
+                .await;
+            this.update_in(cx, |ws, window, cx| match derived {
+                Ok((key, sealed)) => {
+                    let (sealed_path, plain_path, writer) = {
+                        let state = app_state(cx);
+                        (
+                            state.store.sealed_path(&id),
+                            state.store.plain_path(&id),
+                            state.writer.clone(),
+                        )
+                    };
+                    // Order required by spec: write .spad -> update index -> wipe .txt.
+                    writer.write(sealed_path, sealed);
+                    ws.notes.update(cx, |notes, cx| {
+                        notes.update_meta(&id, cx, |m| {
+                            m.protected = true;
+                            m.title = None;
+                        });
+                        notes.flush(cx);
+                    });
+                    writer.wipe_and_remove(plain_path);
+                    doc.update(cx, |doc, cx| {
+                        doc.cancel_autosave();
+                        doc.protection = Protection::Unlocked(key);
+                        cx.notify();
+                    });
+                    ws.focus_active(window, cx);
+                    cx.notify();
+                }
+                Err(e) => {
+                    ws.file_notice = Some(e.to_string());
+                    ws.focus_active(window, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Flushes and locks the active protected document (wipes text and key from memory).
+    pub fn lock_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_document().cloned() else {
+            return;
+        };
+        if !doc.read(cx).protection.is_protected() {
+            return;
+        }
+        doc.update(cx, |doc, cx| doc.lock(cx));
+        self.focus_active(window, cx);
+        self.refresh_find(cx);
+        cx.notify();
+    }
+
+    /// Attempts to unlock `doc` using the password typed into `doc.unlock_input`.
+    pub fn unlock_document(
+        &mut self,
+        doc: Entity<Document>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, password) = {
+            let d = doc.read(cx);
+            let pw = d.unlock_input.read(cx).text().to_string();
+            (d.note.clone(), pw)
+        };
+        if password.is_empty() {
+            return;
+        }
+        let store = app_state(cx).store.clone();
+        // Flush any queued writes first so the latest .spad is on disk.
+        let writer = app_state(cx).writer.clone();
+        let _ = window;
+        cx.spawn(async move |this, cx| {
+            let opened = cx
+                .background_spawn(async move {
+                    let _ = writer.flush(std::time::Duration::from_secs(2));
+                    let bytes = store
+                        .read_sealed(&id)
+                        .map_err(|_| sweetpad_core::crypto::CryptoError::BadFormat)?;
+                    sweetpad_core::crypto::open(&password, &bytes)
+                })
+                .await;
+            this.update(cx, |ws, cx| match opened {
+                Ok((text, key)) => {
+                    doc.update(cx, |doc, cx| doc.unlock(&text, key, cx));
+                    ws.refresh_find(cx);
+                    cx.notify();
+                }
+                Err(e) => {
+                    doc.update(cx, |doc, cx| {
+                        doc.unlock_error = Some(e.to_string().into());
+                        doc.unlock_input.update(cx, |inp, cx| inp.set_text("", cx));
+                        cx.notify();
+                    });
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn unprotect_document(
+        &mut self,
+        doc: Entity<Document>,
+        prompt: Entity<PasswordPrompt>,
+        password: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        doc.update(cx, |d, cx| d.flush(cx));
+        let id = doc.read(cx).note.clone();
+        let store = app_state(cx).store.clone();
+        let writer = app_state(cx).writer.clone();
+        let id_read = id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let opened = cx
+                .background_spawn(async move {
+                    let _ = writer.flush(std::time::Duration::from_secs(2));
+                    let bytes = store
+                        .read_sealed(&id_read)
+                        .map_err(|_| sweetpad_core::crypto::CryptoError::BadFormat)?;
+                    sweetpad_core::crypto::open(&password, &bytes)
+                })
+                .await;
+            this.update_in(cx, |ws, window, cx| match opened {
+                Ok((disk_text, _)) => {
+                    ws.password_prompt = None;
+                    let text = if doc.read(cx).protection.is_locked() {
+                        disk_text
+                    } else {
+                        doc.read(cx).editor.read(cx).text().to_string()
+                    };
+                    let title = sweetpad_core::note::title_from_content(&text);
+                    let (plain_path, sealed_path, writer) = {
+                        let state = app_state(cx);
+                        (
+                            state.store.plain_path(&id),
+                            state.store.sealed_path(&id),
+                            state.writer.clone(),
+                        )
+                    };
+                    writer.write(plain_path, text.as_bytes().to_vec());
+                    ws.notes.update(cx, |notes, cx| {
+                        notes.update_meta(&id, cx, |m| {
+                            m.protected = false;
+                            m.title = Some(title);
+                        });
+                        notes.flush(cx);
+                    });
+                    writer.wipe_and_remove(sealed_path);
+                    doc.update(cx, |doc, cx| {
+                        doc.cancel_autosave();
+                        doc.protection = Protection::None;
+                        doc.unlock_error = None;
+                        if !doc.loaded {
+                            doc.finish_loading(&text, cx);
+                        }
+                        cx.notify();
+                    });
+                    ws.focus_active(window, cx);
+                    cx.notify();
+                }
+                Err(e) => {
+                    prompt.update(cx, |p, cx| p.set_error(e.to_string(), window, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn change_document_password(
+        &mut self,
+        doc: Entity<Document>,
+        prompt: Entity<PasswordPrompt>,
+        current_password: String,
+        new_password: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        doc.update(cx, |d, cx| d.flush(cx));
+        let id = doc.read(cx).note.clone();
+        let current_text = (!doc.read(cx).protection.is_locked())
+            .then(|| doc.read(cx).editor.read(cx).text().to_string());
+        let store = app_state(cx).store.clone();
+        let writer = app_state(cx).writer.clone();
+        let params = app_state(cx).kdf_params;
+        let id_read = id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let rekeyed = cx
+                .background_spawn(async move {
+                    let _ = writer.flush(std::time::Duration::from_secs(2));
+                    let bytes = store
+                        .read_sealed(&id_read)
+                        .map_err(|_| sweetpad_core::crypto::CryptoError::BadFormat)?;
+                    let (disk_text, _) = sweetpad_core::crypto::open(&current_password, &bytes)?;
+                    let plaintext = current_text.unwrap_or(disk_text);
+                    let new_key = sweetpad_core::crypto::new_key(&new_password, params)?;
+                    let sealed = sweetpad_core::crypto::seal(&new_key, &plaintext);
+                    Ok::<_, sweetpad_core::crypto::CryptoError>((new_key, sealed))
+                })
+                .await;
+            this.update_in(cx, |ws, window, cx| match rekeyed {
+                Ok((new_key, sealed)) => {
+                    ws.password_prompt = None;
+                    let state = app_state(cx);
+                    state.writer.write(state.store.sealed_path(&id), sealed);
+                    doc.update(cx, |doc, cx| {
+                        if !doc.protection.is_locked() {
+                            doc.protection = Protection::Unlocked(new_key);
+                        }
+                        cx.notify();
+                    });
+                    ws.focus_active(window, cx);
+                    cx.notify();
+                }
+                Err(e) => {
+                    prompt.update(cx, |p, cx| p.set_error(e.to_string(), window, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn on_protect_note(&mut self, _: &ProtectNote, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_protect_prompt(window, cx);
+    }
+
+    fn on_unprotect_note(
+        &mut self,
+        _: &UnprotectNote,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_unprotect_prompt(window, cx);
+    }
+
+    fn on_lock_note(&mut self, _: &LockNote, window: &mut Window, cx: &mut Context<Self>) {
+        self.lock_active(window, cx);
+    }
+
+    fn on_change_password(
+        &mut self,
+        _: &ChangePassword,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_change_password_prompt(window, cx);
+    }
+
     /// Opens the find bar (or refocuses it), prefilled with a one-line selection.
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let selected = self.active_document().and_then(|doc| {
@@ -1034,13 +1481,28 @@ impl Workspace {
         self.wire_document(doc, cx)
     }
 
+    pub(crate) fn new_locked_document(
+        &mut self,
+        note: NoteId,
+        state: Option<TabState>,
+        cx: &mut Context<Self>,
+    ) -> Entity<Document> {
+        let doc = cx.new(|cx| Document::locked(note, state, cx));
+        self.wire_document(doc, cx)
+    }
+
     /// Styles the document's editor and subscribes to its changes.
     fn wire_document(&mut self, doc: Entity<Document>, cx: &mut Context<Self>) -> Entity<Document> {
         let style = editor_style(cx);
+        let input_style = ui_input_style(cx);
         doc.read(cx)
             .editor
             .clone()
             .update(cx, |editor, cx| editor.set_style(style, cx));
+        doc.read(cx)
+            .unlock_input
+            .clone()
+            .update(cx, |editor, cx| editor.set_style(input_style, cx));
         let observe = cx.observe(&doc, |ws, _, cx| {
             ws.session_changed(cx);
             cx.notify();
@@ -1057,6 +1519,9 @@ impl Workspace {
                 if ws.active_document() == Some(&doc) {
                     ws.refresh_find(cx);
                 }
+            }
+            DocumentEvent::UnlockRequested => {
+                ws.unlock_document(doc, None, cx);
             }
         });
         self.doc_subscriptions
@@ -1086,7 +1551,12 @@ impl Workspace {
     pub(crate) fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
         match self.active_document() {
             Some(doc) => {
-                let handle = doc.read(cx).editor.focus_handle(cx);
+                let d = doc.read(cx);
+                let handle = if d.protection.is_locked() {
+                    d.unlock_input.focus_handle(cx)
+                } else {
+                    d.editor.focus_handle(cx)
+                };
                 window.focus(&handle, cx);
             }
             None => window.focus(&self.focus_handle, cx),
@@ -1095,9 +1565,14 @@ impl Workspace {
 
     fn apply_editor_style(&mut self, cx: &mut Context<Self>) {
         let style = editor_style(cx);
+        let input_style = ui_input_style(cx);
         for doc in &self.tabs {
-            let editor = doc.read(cx).editor.clone();
+            let (editor, unlock_input) = {
+                let d = doc.read(cx);
+                (d.editor.clone(), d.unlock_input.clone())
+            };
             editor.update(cx, |editor, cx| editor.set_style(style.clone(), cx));
+            unlock_input.update(cx, |editor, cx| editor.set_style(input_style.clone(), cx));
         }
         cx.notify();
     }
@@ -1138,6 +1613,76 @@ impl Workspace {
                 |d, bar| d.child(bar),
             )
             .map(|d| match self.active_document() {
+                Some(doc) if doc.read(cx).protection.is_locked() => {
+                    let doc_entity = doc.clone();
+                    let (unlock_input, unlock_error) = {
+                        let d = doc.read(cx);
+                        (d.unlock_input.clone(), d.unlock_error.clone())
+                    };
+                    d.items_center()
+                        .justify_center()
+                        .gap(px(10.))
+                        .on_action(cx.listener({
+                            let doc_entity = doc_entity.clone();
+                            move |ws, _: &crate::actions::Confirm, window, cx| {
+                                ws.unlock_document(doc_entity.clone(), Some(window), cx)
+                            }
+                        }))
+                        .child(
+                            div()
+                                .w(px(300.))
+                                .p(px(16.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.))
+                                .border_1()
+                                .border_color(hsla(c.border))
+                                .rounded(px(6.))
+                                .child(
+                                    div()
+                                        .text_color(hsla(c.foreground))
+                                        .child("Protected note \u{1F512}"),
+                                )
+                                .child(
+                                    div()
+                                        .debug_selector(|| "unlock-input".into())
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(hsla(c.border))
+                                        .bg(hsla(c.background))
+                                        .child(unlock_input),
+                                )
+                                .when_some(unlock_error, |d, err| {
+                                    d.child(
+                                        div()
+                                            .debug_selector(|| "unlock-error".into())
+                                            .text_size(px(12.))
+                                            .text_color(hsla(c.danger))
+                                            .child(err),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("unlock-button")
+                                        .debug_selector(|| "unlock-button".into())
+                                        .px(px(12.))
+                                        .py(px(6.))
+                                        .rounded(px(4.))
+                                        .bg(hsla(c.accent))
+                                        .text_color(hsla(c.background))
+                                        .flex()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(move |ws, _, window, cx| {
+                                            ws.unlock_document(doc_entity.clone(), Some(window), cx)
+                                        }))
+                                        .child("Unlock"),
+                                ),
+                        )
+                }
                 Some(doc) => d
                     .pl(px(16.))
                     .pr(px(8.))
@@ -1227,6 +1772,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_select_theme))
             .on_action(cx.listener(Self::on_reload_plugins))
             .on_action(cx.listener(Self::on_open_plugins_folder))
+            .on_action(cx.listener(Self::on_protect_note))
+            .on_action(cx.listener(Self::on_unprotect_note))
+            .on_action(cx.listener(Self::on_lock_note))
+            .on_action(cx.listener(Self::on_change_password))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
@@ -1314,6 +1863,25 @@ impl Render for Workspace {
                         .child(dialog),
                 )
             })
+            .when_some(
+                self.password_prompt.as_ref().map(|(p, _)| p.clone()),
+                |d, prompt| {
+                    d.child(
+                        div()
+                            .id("password-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(gpui::black().opacity(0.25))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .child(prompt),
+                    )
+                },
+            )
     }
 }
 
@@ -1842,7 +2410,7 @@ mod tests {
         let (ws, cx) = workspace(cx);
         cx.simulate_input("x");
         click(cx, "menu-button");
-        for _ in 0..10 {
+        for _ in 0..20 {
             cx.simulate_keystrokes("down"); // stops at the last item: Delete note
         }
         cx.simulate_keystrokes("enter");

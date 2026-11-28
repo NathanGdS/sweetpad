@@ -81,7 +81,10 @@ pub fn render(recents: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .map(|(ix, meta)| {
                     let is_active = active.as_ref() == Some(&meta.id);
                     let id = meta.id.clone();
-                    let mut title = row_title(&meta).to_string();
+                    let mut title = ws
+                        .unlocked_title(&meta.id, cx)
+                        .unwrap_or_else(|| row_title(&meta))
+                        .to_string();
                     if meta.protected {
                         title.push_str(" 🔒");
                     }
