@@ -14,11 +14,14 @@ use super::find_bar::{FindBar, FindBarEvent, FindNext, FindPrev, OpenFind};
 use super::menu::{Menu, MenuEvent, MenuItem};
 use super::password_prompt::{PasswordPrompt, PasswordPromptEvent, PromptKind};
 use super::quick_switcher::{QuickSwitcher, QuickSwitcherEvent};
-use super::{UI_FONT, UI_TEXT_SIZE, editor_style, sidebar, status_bar, tab_bar, ui_input_style};
+use super::{
+    UI_FONT, UI_TEXT_SIZE, editor_style, sidebar, status_bar, tab_bar, ui_input_style, update_bar,
+};
 use crate::actions::{
-    ChangePassword, CloseTab, DeleteNote, LockNote, NewNote, NextTab, OpenFile, OpenPluginsFolder,
-    PrevTab, ProtectNote, QuickSwitch, ReloadPlugins, Save, SaveAs, SelectTheme, ToggleMenu,
-    ToggleSidebar, ToggleWordWrap, UnprotectNote, ZoomIn, ZoomOut, ZoomReset,
+    ChangePassword, CheckForUpdates, CloseTab, DeleteNote, DismissUpdate, InstallUpdate, LockNote,
+    NewNote, NextTab, OpenFile, OpenPluginsFolder, PrevTab, ProtectNote, QuickSwitch,
+    ReloadPlugins, Save, SaveAs, SelectTheme, ShowAbout, ToggleMenu, ToggleSidebar, ToggleWordWrap,
+    UnprotectNote, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::app_state::{AppState, app_state};
 use crate::document::{Document, DocumentEvent, Protection};
@@ -76,6 +79,12 @@ impl Workspace {
             });
         let notes = cx.new(|cx| Notes::load(cx));
         let notes_changed = cx.observe(&notes, |_, _, cx| cx.notify());
+        let mut subscriptions = vec![theme_changed, notes_changed];
+        if let Some(crate::updater::GlobalUpdater(updater)) =
+            cx.try_global::<crate::updater::GlobalUpdater>().cloned()
+        {
+            subscriptions.push(cx.observe(&updater, |_, _, cx| cx.notify()));
+        }
         let mut ws = Workspace {
             focus_handle: cx.focus_handle(),
             notes,
@@ -96,7 +105,7 @@ impl Workspace {
             window_state: Some(crate::persistence::window_state(window.window_bounds())),
             session_task: None,
             window_title: String::new(),
-            _subscriptions: vec![theme_changed, notes_changed],
+            _subscriptions: subscriptions,
             doc_subscriptions: Default::default(),
         };
         let session = crate::persistence::load_session(ws.notes.read(cx).index(), cx);
@@ -648,6 +657,20 @@ impl Workspace {
                 disabled: Some(crate::theme::format_plugin_error(err).into()),
             });
         }
+        items.push(MenuItem {
+            id: "check-updates".into(),
+            label: "Check for updates".into(),
+            shortcut: None,
+            action: Box::new(CheckForUpdates),
+            disabled: None,
+        });
+        items.push(MenuItem {
+            id: "about".into(),
+            label: "About".into(),
+            shortcut: None,
+            action: Box::new(ShowAbout),
+            disabled: None,
+        });
         items.push(MenuItem {
             id: "delete-note".into(),
             label: "Delete note".into(),
@@ -1315,6 +1338,68 @@ impl Workspace {
         self.open_change_password_prompt(window, cx);
     }
 
+    pub(crate) fn on_check_for_updates(
+        &mut self,
+        _: &CheckForUpdates,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let updater = match cx.try_global::<crate::updater::GlobalUpdater>() {
+            Some(g) => g.0.clone(),
+            None => {
+                let u = cx.new(|cx| crate::updater::Updater::new(cx));
+                self._subscriptions
+                    .push(cx.observe(&u, |_, _, cx| cx.notify()));
+                cx.set_global(crate::updater::GlobalUpdater(u.clone()));
+                u
+            }
+        };
+        updater.update(cx, |u, cx| u.check(true, cx));
+    }
+
+    pub(crate) fn on_install_update(
+        &mut self,
+        _: &InstallUpdate,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(g) = cx.try_global::<crate::updater::GlobalUpdater>().cloned() {
+            g.0.update(cx, |u, cx| u.install(cx));
+        }
+    }
+
+    pub(crate) fn on_dismiss_update(
+        &mut self,
+        _: &DismissUpdate,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(g) = cx.try_global::<crate::updater::GlobalUpdater>().cloned() {
+            g.0.update(cx, |u, cx| u.dismiss(cx));
+        }
+    }
+
+    fn on_show_about(&mut self, _: &ShowAbout, window: &mut Window, cx: &mut Context<Self>) {
+        let version = app_state(cx).version;
+        let dialog = cx.new(|cx| {
+            ConfirmDialog::new(
+                "About SweetPad",
+                format!("SweetPad {version}"),
+                "OK",
+                false,
+                window,
+                cx,
+            )
+        });
+        let sub = cx.subscribe_in(&dialog, window, |ws, _, _, window, cx| {
+            ws.dialog = None;
+            ws.focus_active(window, cx);
+            cx.notify();
+        });
+        self.dialog = Some((dialog, sub));
+        cx.notify();
+    }
+
     /// Opens the find bar (or refocuses it), prefilled with a one-line selection.
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let selected = self.active_document().and_then(|doc| {
@@ -1776,6 +1861,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_unprotect_note))
             .on_action(cx.listener(Self::on_lock_note))
             .on_action(cx.listener(Self::on_change_password))
+            .on_action(cx.listener(Self::on_check_for_updates))
+            .on_action(cx.listener(Self::on_install_update))
+            .on_action(cx.listener(Self::on_dismiss_update))
+            .on_action(cx.listener(Self::on_show_about))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
@@ -1806,6 +1895,7 @@ impl Render for Workspace {
                     .when(self.sidebar_open, |d| d.child(sidebar::render(recents, cx)))
                     .child(self.render_editor_area(cx)),
             )
+            .when_some(update_bar::render(cx), |d, bar| d.child(bar))
             .child(status_bar::render(status, cx))
             .when_some(
                 self.quick_switcher.as_ref().map(|(s, _)| s.clone()),

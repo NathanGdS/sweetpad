@@ -20,6 +20,10 @@ gpui_platform.workspace = true
 log = { workspace = true, features = ["std"] }
 serde_json.workspace = true
 sweetpad-core.workspace = true
+ureq.workspace = true
+
+[build-dependencies]
+winresource.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

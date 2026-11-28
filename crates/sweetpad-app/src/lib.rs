@@ -15,6 +15,8 @@ pub mod startup;
 #[cfg(test)]
 pub mod test_support;
 pub mod theme;
+pub mod update_key;
+pub mod updater;
 pub mod views;
 
 use std::path::PathBuf;
@@ -136,6 +138,7 @@ pub fn run(options: Options) {
             .detach();
         }
         persistence::start_background_jobs(cx);
+        updater::Updater::init(cx);
         cx.activate(true);
         // Last chance to get every note on disk.
         cx.on_app_quit(|cx| {

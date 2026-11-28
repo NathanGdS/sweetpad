@@ -8,6 +8,7 @@ pub mod quick_switcher;
 pub mod sidebar;
 pub mod status_bar;
 pub mod tab_bar;
+pub mod update_bar;
 pub mod workspace;
 
 use gpui::{App, Pixels, px};
