@@ -49,10 +49,11 @@ impl KdfParams {
         p: 1,
     };
 
-    /// Bounds checked before running Argon2, so a crafted file can't demand gigabytes.
+    /// Bounds checked before running Argon2, so a crafted file can't demand a huge
+    /// allocation (which aborts the process) or minutes of work: up to 4x production.
     fn is_sane(&self) -> bool {
-        (8..=1_048_576).contains(&self.m_kib)
-            && (1..=10).contains(&self.t)
+        (8..=262_144).contains(&self.m_kib)
+            && (1..=6).contains(&self.t)
             && (1..=16).contains(&self.p)
     }
 }
@@ -233,6 +234,34 @@ mod tests {
         assert_eq!(
             CryptoError::WrongPasswordOrCorrupt.to_string(),
             "Wrong password."
+        );
+    }
+
+    #[test]
+    fn oversized_kdf_params_are_refused_before_argon2() {
+        let key = new_key("pw", P).unwrap();
+        let sealed = seal(&key, "text");
+        let with = |m_kib: u32, t: u32| {
+            let mut s = sealed.clone();
+            s[PARAMS_AT..PARAMS_AT + 4].copy_from_slice(&m_kib.to_le_bytes());
+            s[PARAMS_AT + 4..PARAMS_AT + 8].copy_from_slice(&t.to_le_bytes());
+            s
+        };
+        // 1 GiB x 10 passes would be accepted by a loose bound.
+        assert_eq!(
+            open("pw", &with(1_048_576, 3)).unwrap_err(),
+            CryptoError::BadFormat
+        );
+        assert_eq!(
+            open("pw", &with(65_536, 10)).unwrap_err(),
+            CryptoError::BadFormat
+        );
+        // Production values stay valid (wrong-password, not a format error).
+        assert_eq!(
+            read_header(&with(KdfParams::PRODUCTION.m_kib, KdfParams::PRODUCTION.t))
+                .unwrap()
+                .0,
+            KdfParams::PRODUCTION
         );
     }
 
